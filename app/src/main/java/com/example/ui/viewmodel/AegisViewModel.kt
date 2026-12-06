@@ -312,19 +312,25 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val ctx = getApplication<Application>()
         ContentFilterEngine.disarmForUninstall()
         // Programmatically remove Device Admin so Android allows uninstalling Aegis Shield cleanly
-        runCatching {
+        val removedAdmin = runCatching {
             val dpm = ctx.getSystemService(android.content.Context.DEVICE_POLICY_SERVICE)
                 as android.app.admin.DevicePolicyManager
             val comp = SystemGuardChecker.getDeviceAdminComponent(ctx)
             if (dpm.isAdminActive(comp)) {
                 dpm.removeActiveAdmin(comp)
             }
+            true
+        }.getOrDefault(false)
+        if (removedAdmin) {
+            deviceAdminActiveFlow.value = false
         }
         AegisVpnService.stop(ctx)
         viewModelScope.launch {
             repository.disarmForUninstall()
-            refreshSystemGuardStatuses()
             showBanner("Anti-Uninstall OFF — You can uninstall now")
+            // DevicePolicyManager.removeActiveAdmin is asynchronous on Android; re-sync after OS completes
+            delay(450L)
+            refreshSystemGuardStatuses()
         }
     }
 

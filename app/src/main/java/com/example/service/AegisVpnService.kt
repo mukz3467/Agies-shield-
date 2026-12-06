@@ -118,6 +118,7 @@ class AegisVpnService : VpnService() {
         tunInterface = null
         vpnJob?.cancel()
         vpnJob = serviceScope.launch {
+            var localPfd: ParcelFileDescriptor? = null
             try {
                 val settings = repository.settingsFlow.first()
                 activeUpstreamDns = settings.dnsProvider
@@ -137,6 +138,13 @@ class AegisVpnService : VpnService() {
                     .addDnsServer(LOCAL_DNS_SERVER)
                     .addRoute(LOCAL_DNS_SERVER, 32)
 
+                // Seal IPv6 DNS leaks on 4G/5G carrier networks
+                runCatching {
+                    builder.addAddress(LOCAL_VPN_IPV6_ADDRESS, 128)
+                    builder.addDnsServer(LOCAL_DNS_IPV6_SERVER)
+                    builder.addRoute(LOCAL_DNS_IPV6_SERVER, 128)
+                }
+
                 // Exclude ourselves to avoid any loop
                 runCatching { builder.addDisallowedApplication(packageName) }
 
@@ -148,6 +156,7 @@ class AegisVpnService : VpnService() {
                     return@launch
                 }
 
+                localPfd = pfd
                 tunInterface = pfd
                 _isRunning.value = true
                 registerNetworkSwitchCallback()
@@ -166,13 +175,13 @@ class AegisVpnService : VpnService() {
                     if (length <= 0) continue
 
                     val packetCopy = buffer.copyOf(length)
-                    val parsed = DnsPacketCodec.parseIpv4UdpDns(packetCopy, length) ?: continue
+                    val parsed = DnsPacketCodec.parseDnsPacket(packetCopy, length) ?: continue
                     val domain = parsed.queryDomain ?: continue
 
                     val filterResult = ContentFilterEngine.evaluateDomain(domain)
                     if (filterResult.blocked) {
                         val nxPayload = DnsPacketCodec.buildNxDomainDnsPayload(parsed.dnsPayload)
-                        val responsePacket = DnsPacketCodec.buildIpv4UdpResponse(parsed, nxPayload)
+                        val responsePacket = DnsPacketCodec.buildDnsResponse(parsed, nxPayload)
                         synchronized(output) {
                             runCatching { output.write(responsePacket) }
                         }
@@ -189,7 +198,7 @@ class AegisVpnService : VpnService() {
                         launch {
                             val upstreamPayload = forwardToUpstreamDns(parsed.dnsPayload)
                             if (upstreamPayload != null) {
-                                val responsePacket = DnsPacketCodec.buildIpv4UdpResponse(parsed, upstreamPayload)
+                                val responsePacket = DnsPacketCodec.buildDnsResponse(parsed, upstreamPayload)
                                 synchronized(output) {
                                     runCatching { output.write(responsePacket) }
                                 }
@@ -200,7 +209,11 @@ class AegisVpnService : VpnService() {
             } catch (e: Exception) {
                 Log.e(TAG, "VPN firewall loop interrupted", e)
             } finally {
-                _isRunning.value = false
+                if (localPfd != null && tunInterface === localPfd) {
+                    runCatching { localPfd.close() }
+                    tunInterface = null
+                    _isRunning.value = false
+                }
             }
         }
     }
@@ -310,6 +323,8 @@ class AegisVpnService : VpnService() {
         private const val NOTIFICATION_ID = 4109
         private const val LOCAL_VPN_ADDRESS = "10.88.0.1"
         private const val LOCAL_DNS_SERVER = "10.88.0.2"
+        private const val LOCAL_VPN_IPV6_ADDRESS = "fd00:ae61:5::1"
+        private const val LOCAL_DNS_IPV6_SERVER = "fd00:ae61:5::2"
 
         const val ACTION_START = "com.example.action.START_VPN_SHIELD"
         const val ACTION_STOP = "com.example.action.STOP_VPN_SHIELD"

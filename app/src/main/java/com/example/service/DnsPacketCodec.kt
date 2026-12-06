@@ -9,14 +9,61 @@ data class ParsedDnsPacket(
     val srcPort: Int,
     val dstPort: Int,
     val dnsPayload: ByteArray,
-    val queryDomain: String?
+    val queryDomain: String?,
+    val ipVersion: Int = 4
 )
 
 /**
- * Pure-Kotlin IPv4 + UDP + DNS packet parser and response builder
+ * Pure-Kotlin IPv4 + IPv6 + UDP + DNS packet parser and response builder
  * for zero-overhead local DNS firewall sinkholing and upstream SafeSearch forwarding.
  */
 object DnsPacketCodec {
+
+    fun parseDnsPacket(packet: ByteArray, length: Int): ParsedDnsPacket? {
+        if (length < 28) return null
+        val version = (packet[0].toInt() ushr 4) and 0x0F
+        return when (version) {
+            4 -> parseIpv4UdpDns(packet, length)
+            6 -> parseIpv6UdpDns(packet, length)
+            else -> null
+        }
+    }
+
+    fun parseIpv6UdpDns(packet: ByteArray, length: Int): ParsedDnsPacket? {
+        if (length < 48) return null
+        val version = (packet[0].toInt() ushr 4) and 0x0F
+        if (version != 6) return null
+
+        val nextHeader = packet[6].toInt() and 0xFF
+        if (nextHeader != 17) return null // UDP only
+
+        val ipHeaderLen = 40
+        val srcIp = packet.copyOfRange(8, 24)
+        val dstIp = packet.copyOfRange(24, 40)
+
+        val srcPort = ((packet[ipHeaderLen].toInt() and 0xFF) shl 8) or (packet[ipHeaderLen + 1].toInt() and 0xFF)
+        val dstPort = ((packet[ipHeaderLen + 2].toInt() and 0xFF) shl 8) or (packet[ipHeaderLen + 3].toInt() and 0xFF)
+        if (dstPort != 53) return null
+
+        val udpLen = ((packet[ipHeaderLen + 4].toInt() and 0xFF) shl 8) or (packet[ipHeaderLen + 5].toInt() and 0xFF)
+        val dnsStart = ipHeaderLen + 8
+        val dnsLen = (udpLen - 8).coerceAtMost(length - dnsStart)
+        if (dnsLen < 12) return null
+
+        val dnsPayload = packet.copyOfRange(dnsStart, dnsStart + dnsLen)
+        val queryDomain = extractDnsQname(dnsPayload)
+
+        return ParsedDnsPacket(
+            ipHeaderLen = ipHeaderLen,
+            srcIp = srcIp,
+            dstIp = dstIp,
+            srcPort = srcPort,
+            dstPort = dstPort,
+            dnsPayload = dnsPayload,
+            queryDomain = queryDomain,
+            ipVersion = 6
+        )
+    }
 
     fun parseIpv4UdpDns(packet: ByteArray, length: Int): ParsedDnsPacket? {
         if (length < 28) return null
@@ -97,6 +144,99 @@ object DnsPacketCodec {
             response[11] = 0
         }
         return response
+    }
+
+    /**
+     * Wraps a DNS response payload into a complete IPv4 or IPv6 + UDP packet addressed back to the local client.
+     */
+    fun buildDnsResponse(
+        request: ParsedDnsPacket,
+        dnsResponsePayload: ByteArray
+    ): ByteArray {
+        return if (request.ipVersion == 6) {
+            buildIpv6UdpResponse(request, dnsResponsePayload)
+        } else {
+            buildIpv4UdpResponse(request, dnsResponsePayload)
+        }
+    }
+
+    fun buildIpv6UdpResponse(
+        request: ParsedDnsPacket,
+        dnsResponsePayload: ByteArray
+    ): ByteArray {
+        val ipHeaderLen = 40
+        val udpHeaderLen = 8
+        val udpLen = udpHeaderLen + dnsResponsePayload.size
+        val totalLen = ipHeaderLen + udpLen
+
+        val out = ByteArray(totalLen)
+        val buf = ByteBuffer.wrap(out)
+
+        // IPv6 header (40 bytes)
+        buf.put(0x60.toByte()) // Version 6
+        buf.put(0x00.toByte())
+        buf.put(0x00.toByte())
+        buf.put(0x00.toByte())
+        buf.putShort(udpLen.toShort()) // Payload length
+        buf.put(17.toByte()) // Next header: UDP
+        buf.put(64.toByte()) // Hop limit
+        buf.put(request.dstIp) // Swapped source IPv6 (16 bytes)
+        buf.put(request.srcIp) // Swapped destination IPv6 (16 bytes)
+
+        // UDP header
+        buf.putShort(request.dstPort.toShort())
+        buf.putShort(request.srcPort.toShort())
+        buf.putShort(udpLen.toShort())
+        buf.putShort(0) // Checksum placeholder
+
+        // DNS payload
+        buf.put(dnsResponsePayload)
+
+        // Compute mandatory RFC 8200 IPv6 UDP checksum with pseudo-header
+        val udpChecksum = computeIpv6UdpChecksum(
+            srcIp = request.dstIp,
+            dstIp = request.srcIp,
+            udpSegment = out,
+            udpOffset = ipHeaderLen,
+            udpLength = udpLen
+        )
+        out[ipHeaderLen + 6] = ((udpChecksum ushr 8) and 0xFF).toByte()
+        out[ipHeaderLen + 7] = (udpChecksum and 0xFF).toByte()
+        return out
+    }
+
+    private fun computeIpv6UdpChecksum(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        udpSegment: ByteArray,
+        udpOffset: Int,
+        udpLength: Int
+    ): Int {
+        var sum = 0
+        for (idx in 0 until 16 step 2) {
+            sum += ((srcIp[idx].toInt() and 0xFF) shl 8) or (srcIp[idx + 1].toInt() and 0xFF)
+        }
+        for (idx in 0 until 16 step 2) {
+            sum += ((dstIp[idx].toInt() and 0xFF) shl 8) or (dstIp[idx + 1].toInt() and 0xFF)
+        }
+        sum += (udpLength ushr 16) and 0xFFFF
+        sum += udpLength and 0xFFFF
+        sum += 17 // Next header UDP
+
+        var i = udpOffset
+        val end = udpOffset + udpLength
+        while (i < end - 1) {
+            sum += ((udpSegment[i].toInt() and 0xFF) shl 8) or (udpSegment[i + 1].toInt() and 0xFF)
+            i += 2
+        }
+        if (i < end) {
+            sum += (udpSegment[i].toInt() and 0xFF) shl 8
+        }
+        while ((sum ushr 16) != 0) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+        val result = sum.inv() and 0xFFFF
+        return if (result == 0) 0xFFFF else result
     }
 
     /**

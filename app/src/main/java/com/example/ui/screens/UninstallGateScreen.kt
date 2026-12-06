@@ -41,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,7 +78,7 @@ fun UninstallGateScreen(
 ) {
     BackHandler(onBack = onBack)
 
-    var isPasswordVerified by remember { mutableStateOf(false) }
+    var unlockedInSession by rememberSaveable { mutableStateOf(false) }
     var passwordInput by remember { mutableStateOf("") }
     var confirmPasswordInput by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
@@ -87,13 +88,22 @@ fun UninstallGateScreen(
     val unlockAtMs = uiState.settings.uninstallUnlockAtMs
     val hasActiveTimer = unlockAtMs > 0L && nowMs < unlockAtMs
     val isTimerCompleted = unlockAtMs > 0L && nowMs >= unlockAtMs
-    val isUnlocked = isPasswordVerified || isTimerCompleted
+    val isUnlocked = unlockedInSession || isTimerCompleted
+
+    LaunchedEffect(isTimerCompleted) {
+        if (isTimerCompleted) {
+            unlockedInSession = true
+        }
+    }
 
     LaunchedEffect(unlockAtMs) {
         if (unlockAtMs > 0L) {
             while (true) {
                 nowMs = System.currentTimeMillis()
-                if (nowMs >= unlockAtMs) break
+                if (nowMs >= unlockAtMs) {
+                    unlockedInSession = true
+                    break
+                }
                 delay(1000L)
             }
         }
@@ -216,7 +226,7 @@ fun UninstallGateScreen(
                         onDone = {
                             if (hasPasswordSet) {
                                 if (onVerifyPassword(passwordInput)) {
-                                    isPasswordVerified = true
+                                    unlockedInSession = true
                                     passwordInput = ""
                                     errorMessage = null
                                 } else {
@@ -309,7 +319,7 @@ fun UninstallGateScreen(
                             }
                         } else {
                             if (onVerifyPassword(passwordInput)) {
-                                isPasswordVerified = true
+                                unlockedInSession = true
                                 passwordInput = ""
                                 errorMessage = null
                             } else {

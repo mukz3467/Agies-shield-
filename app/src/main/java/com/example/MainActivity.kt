@@ -65,6 +65,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
@@ -72,6 +73,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.service.AegisAccessibilityService
 import com.example.service.AegisVpnService
 import com.example.service.SystemGuardChecker
 import com.example.ui.components.AccessibilityDisclosureDialog
@@ -135,14 +137,15 @@ fun AegisShieldApp(
     // Tracks 1-Tap Auto-Arm Sequence across all 3 Android system layers
     var autoArmChainRunning by rememberSaveable { mutableStateOf(false) }
 
-    lateinit var launchNextAutoArmStep: (assumeVpnJustStarted: Boolean) -> Unit
-    lateinit var launchVpnPrepareOrStart: () -> Unit
+    val latestAutoArmRunning by rememberUpdatedState(autoArmChainRunning)
+    val nextAutoArmStepRef = remember { mutableStateOf<(Boolean) -> Unit>({}) }
+    val vpnPrepareOrStartRef = remember { mutableStateOf<() -> Unit>({}) }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
         // Always continue to VPN consent right after notification dialog finishes
-        launchVpnPrepareOrStart()
+        vpnPrepareOrStartRef.value()
     }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
@@ -151,8 +154,8 @@ fun AegisShieldApp(
         if (result.resultCode == Activity.RESULT_OK) {
             AegisVpnService.start(context)
             viewModel.showBanner("1/3 DNS Firewall armed — continuing auto-lock")
-            if (autoArmChainRunning) {
-                launchNextAutoArmStep(true)
+            if (latestAutoArmRunning) {
+                nextAutoArmStepRef.value(true)
             }
         } else {
             autoArmChainRunning = false
@@ -173,19 +176,20 @@ fun AegisShieldApp(
         }
     }
 
-    launchVpnPrepareOrStart = {
+    fun launchVpnPrepareOrStart() {
         val prepareIntent = VpnService.prepare(context)
         if (prepareIntent != null) {
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
             AegisVpnService.start(context)
             if (autoArmChainRunning) {
-                launchNextAutoArmStep(true)
+                nextAutoArmStepRef.value(true)
             } else {
                 viewModel.showBanner("Local DNS Firewall & SafeSearch armed")
             }
         }
     }
+    vpnPrepareOrStartRef.value = ::launchVpnPrepareOrStart
 
     fun requestVpnStart() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -215,7 +219,7 @@ fun AegisShieldApp(
         deviceAdminLauncher.launch(intent)
     }
 
-    launchNextAutoArmStep = { assumeVpnJustStarted ->
+    fun launchNextAutoArmStep(assumeVpnJustStarted: Boolean) {
         val vpnActive = assumeVpnJustStarted || AegisVpnService.isRunning.value
         val accActive = SystemGuardChecker.isAccessibilityEnabled(context)
         val adminActive = SystemGuardChecker.isDeviceAdminActive(context)
@@ -230,6 +234,7 @@ fun AegisShieldApp(
             }
         }
     }
+    nextAutoArmStepRef.value = ::launchNextAutoArmStep
 
     // Refresh live guard states on return from Settings & auto-continue 1-Tap Arming Sequence
     DisposableEffect(lifecycleOwner, autoArmChainRunning, uiState.settings.permanentLockEnabled) {
@@ -283,6 +288,7 @@ fun AegisShieldApp(
     }
 
     fun openBatteryOptimizationSettings() {
+        AegisAccessibilityService.grantTemporarySettingsBoostGrace()
         runCatching {
             val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -292,6 +298,7 @@ fun AegisShieldApp(
     }
 
     fun openAlwaysOnVpnSettings() {
+        AegisAccessibilityService.grantTemporarySettingsBoostGrace()
         runCatching {
             val intent = Intent(Settings.ACTION_VPN_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

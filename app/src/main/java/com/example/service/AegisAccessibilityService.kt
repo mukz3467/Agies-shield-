@@ -547,12 +547,21 @@ class AegisAccessibilityService : AccessibilityService() {
     }
 
     private fun isTamperingWithAegis(pkg: String): Boolean {
-        // Brief grace period right after enabling Accessibility so user can return to Aegis Shield
-        // and complete Step 3 (Device Admin activation) without getting falsely flagged.
-        if (pkg == "com.android.settings" &&
-            System.currentTimeMillis() - connectedAtTimestamp < POST_CONNECT_SETTINGS_GRACE_MS
-        ) {
-            return false
+        val now = System.currentTimeMillis()
+        val isAdminAlreadyActive = SystemGuardChecker.isDeviceAdminActive(applicationContext)
+
+        // Allow Settings briefly during initial 3-layer arming (Step 2 -> Step 3) and when user
+        // opens Battery Optimization or Always-On VPN settings from the in-app Boost dialog.
+        if (pkg == "com.android.settings") {
+            if (now < settingsBoostGraceUntilMs) return false
+            val graceWindowMs = if (isAdminAlreadyActive) {
+                POST_CONNECT_SETTINGS_GRACE_MS
+            } else {
+                INITIAL_SETUP_SETTINGS_GRACE_MS
+            }
+            if (now - connectedAtTimestamp < graceWindowMs) {
+                return false
+            }
         }
 
         val root = rootInActiveWindow ?: return false
@@ -562,7 +571,6 @@ class AegisAccessibilityService : AccessibilityService() {
         var seesAegis = false
         var seesDangerAction = false
         var seesDeviceAdminActivationPrompt = false
-        val isAdminAlreadyActive = SystemGuardChecker.isDeviceAdminActive(applicationContext)
 
         while (queue.isNotEmpty() && visited < 75) {
             val node = queue.removeFirst()
@@ -687,10 +695,18 @@ class AegisAccessibilityService : AccessibilityService() {
         private const val INTERCEPT_COOLDOWN_MS = 1400L
         private const val NIGHT_INTERCEPT_COOLDOWN_MS = 900L
         private const val POST_CONNECT_SETTINGS_GRACE_MS = 4000L
+        private const val INITIAL_SETUP_SETTINGS_GRACE_MS = 30_000L
         private const val SHORT_VIDEO_BACK_COOLDOWN_MS = 650L
         private const val NIGHT_SHORT_VIDEO_BACK_COOLDOWN_MS = 500L
         private const val SHORT_VIDEO_LOG_DEDUPE_MS = 4000L
         private const val VPN_AUTO_HEAL_COOLDOWN_MS = 6000L
+
+        @Volatile
+        private var settingsBoostGraceUntilMs: Long = 0L
+
+        fun grantTemporarySettingsBoostGrace(durationMs: Long = 60_000L) {
+            settingsBoostGraceUntilMs = System.currentTimeMillis() + durationMs
+        }
         private const val MAX_NODES_PER_SCAN = 75
         private const val MAX_SCAN_DEPTH = 11
         private const val MAX_SHORT_VIDEO_NODES_PER_SCAN = 65
