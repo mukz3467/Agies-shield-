@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Aegis Shield</string>
+    <string name="accessibility_service_description">Aegis Shield inspects search bars and URL fields inside protected apps (Chrome, Google, Facebook, Instagram, TikTok, YouTube, Snapchat) to instantly block explicit adult searches, auto-exit Reels/Explore/Shorts/Spotlight feeds 24/7, and prevent accidental disabling while Strict Lock is armed. All filtering happens 100% on your device; zero data ever leaves your phone.</string>
+    <string name="device_admin_description">Prevents impulsive uninstallation of Aegis Shield while your Strict Accountability Lock is active.</string>
+    <string name="vpn_notification_channel_name">Aegis Shield Protection</string>
+    <string name="vpn_notification_channel_desc">Persistent status notification for the on-device adult DNS firewall.</string>
+    <string name="vpn_notification_title">Aegis Shield Active</string>
+    <string name="vpn_notification_text">100% on-device DNS &amp; SafeSearch protection armed</string>
+
+    <!-- Actions & Accessibility -->
+    <string name="cd_shield_orb">3D Aegis security shield status centerpiece</string>
+    <string name="cd_close">Close</string>
+    <string name="cd_panic_reset">Open emergency urge reset breathing exercise</string>
+</resources>

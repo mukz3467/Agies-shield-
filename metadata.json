@@ -1,0 +1,6 @@
+{
+  "name": "Aegis Shield",
+  "description": "Real-time 3D adult content blocker protecting browsers and social platforms with local DNS filtering, in-app search guard, and strict vault lock.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
