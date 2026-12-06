@@ -190,6 +190,47 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun dnsIpv6UdpResponseContainsValidSwappedHeadersAndNonZeroChecksum() {
+        val dnsQuery = byteArrayOf(
+            0x56, 0x78, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 'a'.code.toByte(), 0x03, 'x'.code.toByte(), 'x'.code.toByte(), 'x'.code.toByte(), 0x00,
+            0x00, 0x1C, 0x00, 0x01
+        )
+        val udpLen = 8 + dnsQuery.size
+        val totalLen = 40 + udpLen
+        val reqPacket = ByteArray(totalLen)
+        reqPacket[0] = 0x60.toByte() // IPv6
+        reqPacket[4] = (udpLen ushr 8).toByte()
+        reqPacket[5] = (udpLen and 0xFF).toByte()
+        reqPacket[6] = 17 // Next Header: UDP
+        reqPacket[7] = 64 // Hop Limit
+        // srcIp fd00:ae61:5::1 (bytes 8..23) -> dstIp fd00:ae61:5::2 (bytes 24..39)
+        reqPacket[8] = 0xFD.toByte(); reqPacket[23] = 0x01
+        reqPacket[24] = 0xFD.toByte(); reqPacket[39] = 0x02
+        // srcPort 51234 -> dstPort 53
+        reqPacket[40] = (51234 ushr 8).toByte(); reqPacket[41] = (51234 and 0xFF).toByte()
+        reqPacket[42] = 0; reqPacket[43] = 53
+        reqPacket[44] = (udpLen ushr 8).toByte(); reqPacket[45] = (udpLen and 0xFF).toByte()
+        System.arraycopy(dnsQuery, 0, reqPacket, 48, dnsQuery.size)
+
+        val parsed = DnsPacketCodec.parseDnsPacket(reqPacket, reqPacket.size)
+        assertTrue(parsed != null)
+        assertEquals(6, parsed!!.ipVersion)
+        assertEquals("a.xxx", parsed.queryDomain)
+
+        val nx = DnsPacketCodec.buildNxDomainDnsPayload(parsed.dnsPayload)
+        val resp = DnsPacketCodec.buildDnsResponse(parsed, nx)
+        assertEquals(totalLen, resp.size)
+        assertEquals(0x60.toByte(), resp[0])
+        // Swapped src IPv6 ends in 0x02, dst IPv6 ends in 0x01
+        assertEquals(0x02.toByte(), resp[23])
+        assertEquals(0x01.toByte(), resp[39])
+        // Mandatory non-zero RFC 8200 IPv6 UDP checksum
+        val udpChecksum = ((resp[46].toInt() and 0xFF) shl 8) or (resp[47].toInt() and 0xFF)
+        assertTrue(udpChecksum != 0)
+    }
+
+    @Test
     fun bypassObfuscationUrduScriptAndNsfwToggleGuardWorkWithoutFalsePositives() {
         // Clever leetspeak & spaced-out bypass typing MUST be caught
         assertTrue(ContentFilterEngine.evaluateSearchOrUrl("p0rn").blocked)
