@@ -26,11 +26,13 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
-      - name: Accept Android SDK licenses and install SDK components
+      - name: Accept Android SDK licenses and install required SDK components
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-36.1" "platforms;android-36" "build-tools;36.0.0" || true
+          yes | sdkmanager --licenses
+          sdkmanager "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
 
       - name: Prepare debug signing keystore
         run: |
@@ -55,7 +57,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run Kotlin compilation checks and JVM unit tests
-        run: ./gradlew :app:compileDebugKotlin :app:testDebugUnitTest --tests com.example.ExampleUnitTest --stacktrace
+        run: ./gradlew :app:compileDebugKotlin :app:testDebugUnitTest --stacktrace
 
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --stacktrace
