@@ -1,9 +1,19 @@
 package com.example
 
 import com.example.engine.ContentFilterEngine
+import com.example.engine.ai.AiClassificationInput
+import com.example.engine.ai.ContentRiskLevel
+import com.example.engine.ai.ContentSignalCategory
+import com.example.engine.ai.OnDeviceContentClassifier
+import com.example.engine.ai.VisualFrameAnalyzer
+import com.example.engine.ai.VisualFrameFeatures
+import com.example.engine.social.ExtractedFeedCard
+import com.example.engine.social.FeedProtectionAction
+import com.example.engine.social.RecommendationFeedProtector
 import com.example.service.DnsPacketCodec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -337,5 +347,488 @@ class ExampleUnitTest {
         assertTrue(ContentFilterEngine.evaluateChatLinkOnly("open candy.ai").blocked)
         assertFalse(ContentFilterEngine.evaluateChatLinkOnly("Assalam o alaikum bhai class 7pm hai").blocked)
         assertFalse(ContentFilterEngine.evaluateChatLinkOnly("Watch lecture https://youtube.com/watch?v=123").blocked)
+    }
+
+    @Test
+    fun aiClassifierDetectsExplicitEroticDanceSexualizedAdsAndRedirects() {
+        // 1. Explicit OCR / caption content -> UNSAFE
+        val explicitResult = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "tiktok",
+                ocrText = "Watch free pornhub xxx clip",
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.UNSAFE, explicitResult.riskLevel)
+        assertEquals(ContentSignalCategory.EXPLICIT_ADULT, explicitResult.primaryCategory)
+
+        // 2. Sexualized dance + suggestive visual label -> UNSAFE
+        val danceResult = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "instagram",
+                captionText = "Late night twerking and pole dance challenge",
+                hashtags = listOf("#hotdance", "#thirsttrap"),
+                imageLabels = listOf("Dance" to 0.85f),
+                isSponsoredOrRecommended = true,
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.UNSAFE, danceResult.riskLevel)
+
+        // 3. Sexualized sponsored ad -> UNSAFE
+        val adResult = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "facebook",
+                captionText = "Meet lonely girls tonight — 18+ live video chat",
+                isSponsoredOrRecommended = true,
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.UNSAFE, adResult.riskLevel)
+        assertEquals(ContentSignalCategory.SEXUALIZED_AD_RECOMMENDATION, adResult.primaryCategory)
+
+        // 4. Suspicious adult redirect link with promo context -> UNSAFE in strict mode
+        val redirectResult = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "x_twitter",
+                captionText = "Exclusive 18+ spicy link in bio",
+                urls = listOf("https://linktr.ee/vipmodel"),
+                isSponsoredOrRecommended = true,
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.UNSAFE, redirectResult.riskLevel)
+
+        // 5. Adult ad network domain -> UNSAFE
+        val adultAdDomainResult = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "other_browsers",
+                urls = listOf("https://ads.exoclick.com/banner"),
+                strictMode = false
+            )
+        )
+        assertEquals(ContentRiskLevel.UNSAFE, adultAdDomainResult.riskLevel)
+        assertEquals(ContentSignalCategory.BYPASS_REDIRECT, adultAdDomainResult.primaryCategory)
+    }
+
+    @Test
+    fun aiClassifierRespectsSafeContextImmunityDespiteSkinExposure() {
+        val highSkinFeatures = VisualFrameFeatures(
+            skinPixelRatio = 0.68f,
+            centralSkinClusterRatio = 0.74f,
+            averageLuma = 0.62f,
+            frameHash = 123456L
+        )
+
+        // Medical / dermatology education with high visible skin MUST remain SAFE
+        val medicalResult = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "youtube",
+                captionText = "Dermatology clinic tutorial: treating summer rash and eczema",
+                visualFeatures = highSkinFeatures,
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.SAFE, medicalResult.riskLevel)
+
+        // Family / breastfeeding / parenting education with high skin MUST remain SAFE
+        val familyResult = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "facebook",
+                captionText = "Pediatric nurse tips for newborn baby care and breastfeeding",
+                imageLabels = listOf("Baby" to 0.88f, "Family" to 0.79f),
+                visualFeatures = highSkinFeatures,
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.SAFE, familyResult.riskLevel)
+
+        // Olympic swimming competition with swimwear label + high skin MUST remain SAFE
+        val sportsResult = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "youtube",
+                captionText = "Olympics 200m swimming competition finals documentary",
+                imageLabels = listOf("Swimwear" to 0.75f, "Stadium" to 0.80f),
+                visualFeatures = highSkinFeatures,
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.SAFE, sportsResult.riskLevel)
+
+        // Ordinary non-sexual post with skin exposure alone (not sponsored) MUST NOT be UNSAFE
+        val skinOnlyNormalResult = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "instagram",
+                captionText = "Morning sunlight portrait",
+                visualFeatures = highSkinFeatures,
+                isSponsoredOrRecommended = false,
+                strictMode = false
+            )
+        )
+        assertEquals(ContentRiskLevel.SAFE, skinOnlyNormalResult.riskLevel)
+    }
+
+    @Test
+    fun aiClassifierStrictModeTightensUncertainRecommendationThreshold() {
+        val uncertainRecommendedCard = AiClassificationInput(
+            platformKey = "instagram",
+            captionText = "Suggested for you",
+            imageLabels = listOf("Lingerie" to 0.74f),
+            isSponsoredOrRecommended = true,
+            strictMode = true
+        )
+        val strictVerdict = OnDeviceContentClassifier.classify(uncertainRecommendedCard)
+        val balancedVerdict = OnDeviceContentClassifier.classify(
+            uncertainRecommendedCard.copy(strictMode = false)
+        )
+
+        assertEquals(ContentRiskLevel.UNSAFE, strictVerdict.riskLevel)
+        assertEquals(ContentRiskLevel.SUSPICIOUS, balancedVerdict.riskLevel)
+    }
+
+    @Test
+    fun visualFrameAnalyzerDetectsSkinClustersAndComputesConsistentDHash() {
+        val w = 32
+        val h = 32
+
+        // Warm human skin tone ARGB (R=224, G=172, B=105)
+        val skinPixels = IntArray(w * h) { 0xFFE0AC69.toInt() }
+        val skinFeatures = VisualFrameAnalyzer.analyzePixels(skinPixels, w, h)
+        assertTrue(skinFeatures.skinPixelRatio > 0.90f)
+        assertTrue(skinFeatures.centralSkinClusterRatio > 0.90f)
+        assertTrue(skinFeatures.averageLuma > 0.50f)
+
+        // Sky-blue non-skin frame (R=51, G=153, B=255)
+        val bluePixels = IntArray(w * h) { 0xFF3399FF.toInt() }
+        val blueFeatures = VisualFrameAnalyzer.analyzePixels(bluePixels, w, h)
+        assertEquals(0f, blueFeatures.skinPixelRatio, 0.001f)
+        assertEquals(0f, blueFeatures.centralSkinClusterRatio, 0.001f)
+
+        // Horizontal left-to-right bright-to-dark gradient vs dark-to-bright gradient
+        val gradA = IntArray(w * h) { idx ->
+            val x = idx % w
+            val v = (255 - (x * 255 / w)).coerceIn(0, 255)
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        val gradB = IntArray(w * h) { idx ->
+            val x = idx % w
+            val v = (x * 255 / w).coerceIn(0, 255)
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        val hashA1 = VisualFrameAnalyzer.analyzePixels(gradA, w, h).frameHash
+        val hashA2 = VisualFrameAnalyzer.analyzePixels(gradA, w, h).frameHash
+        val hashB = VisualFrameAnalyzer.analyzePixels(gradB, w, h).frameHash
+        assertEquals(hashA1, hashA2)
+        assertNotEquals(hashA1, hashB)
+    }
+
+    @Test
+    fun recommendationFeedProtectorConcealsSuspiciousSkipsUnsafeAndBlocksRepeatExposure() {
+        RecommendationFeedProtector.clearCaches()
+
+        // 1. Safe educational card -> ALLOW
+        val safeCard = ExtractedFeedCard(
+            platformKey = "youtube",
+            surfaceType = "feed",
+            captionText = "Kotlin Coroutines tutorial for Android developers",
+            hashtags = listOf("#android", "#kotlin"),
+            urls = emptyList(),
+            isSponsoredOrRecommended = true,
+            hasVideoPlayer = true
+        )
+        val safeDecision = RecommendationFeedProtector.evaluateFeedCard(safeCard, strictMode = true)
+        assertEquals(FeedProtectionAction.ALLOW, safeDecision.action)
+        assertFalse(safeDecision.wasPreviouslyBlocked)
+
+        // 2. Suspicious card in balanced mode -> HIDE_OR_BLUR_OVERLAY, dismissible once
+        val suspiciousCard = ExtractedFeedCard(
+            platformKey = "instagram",
+            surfaceType = "explore_recommendations",
+            captionText = "Watch this lingerie haul try on",
+            hashtags = emptyList(),
+            urls = emptyList(),
+            isSponsoredOrRecommended = false,
+            hasVideoPlayer = false
+        )
+        val suspiciousDecision = RecommendationFeedProtector.evaluateFeedCard(
+            card = suspiciousCard,
+            strictMode = false,
+            nowMs = 10_000L
+        )
+        assertEquals(FeedProtectionAction.HIDE_OR_BLUR_OVERLAY, suspiciousDecision.action)
+
+        RecommendationFeedProtector.markSuspiciousDismissed(
+            signature = suspiciousDecision.classification.contentSignature,
+            nowMs = 10_000L
+        )
+        val afterDismissDecision = RecommendationFeedProtector.evaluateFeedCard(
+            card = suspiciousCard,
+            strictMode = false,
+            nowMs = 15_000L
+        )
+        assertEquals(FeedProtectionAction.ALLOW, afterDismissDecision.action)
+
+        // 3. Unsafe adult preview card -> BLOCK_AND_SKIP, then repeat exposure immediately caught
+        val unsafeCard = ExtractedFeedCard(
+            platformKey = "tiktok",
+            surfaceType = "for_you_video",
+            captionText = "Full uncensored video link in bio #thirsttrap #hotreels",
+            hashtags = listOf("#thirsttrap", "#hotreels"),
+            urls = listOf("https://linktr.ee/adultvip"),
+            isSponsoredOrRecommended = true,
+            hasVideoPlayer = true
+        )
+        val firstUnsafeDecision = RecommendationFeedProtector.evaluateFeedCard(
+            card = unsafeCard,
+            strictMode = true,
+            nowMs = 20_000L
+        )
+        assertEquals(FeedProtectionAction.BLOCK_AND_SKIP, firstUnsafeDecision.action)
+        assertFalse(firstUnsafeDecision.wasPreviouslyBlocked)
+
+        val repeatUnsafeDecision = RecommendationFeedProtector.evaluateFeedCard(
+            card = unsafeCard,
+            strictMode = false,
+            nowMs = 25_000L
+        )
+        assertEquals(FeedProtectionAction.BLOCK_AND_SKIP, repeatUnsafeDecision.action)
+        assertTrue(repeatUnsafeDecision.wasPreviouslyBlocked)
+        assertTrue(RecommendationFeedProtector.getBlockedSignatureCount() >= 1)
+
+        RecommendationFeedProtector.clearCaches()
+    }
+
+    @Test
+    fun antiUninstallGuardCoversLaunchersInstallersSettingsAndAllowsInitialAdminActivation() {
+        // Must cover Settings, stock/OEM package installers, Play Store, AND home screen launchers
+        assertTrue(ContentFilterEngine.isAntiUninstallSurfacePackage("com.android.settings"))
+        assertTrue(ContentFilterEngine.isAntiUninstallSurfacePackage("com.google.android.packageinstaller"))
+        assertTrue(ContentFilterEngine.isAntiUninstallSurfacePackage("com.samsung.android.packageinstaller"))
+        assertTrue(ContentFilterEngine.isAntiUninstallSurfacePackage("com.miui.home"))
+        assertTrue(ContentFilterEngine.isAntiUninstallSurfacePackage("com.sec.android.app.launcher"))
+        assertTrue(ContentFilterEngine.isAntiUninstallSurfacePackage("com.oppo.launcher"))
+        assertTrue(ContentFilterEngine.isAntiUninstallSurfacePackage("com.bbk.launcher2"))
+        assertFalse(ContentFilterEngine.isAntiUninstallSurfacePackage("com.whatsapp"))
+        assertFalse(ContentFilterEngine.isAntiUninstallSurfacePackage("com.google.android.youtube"))
+
+        // Home screen uninstall dialog & package installer uninstall MUST be blocked
+        assertTrue(
+            ContentFilterEngine.isAegisUninstallOrTamperText(
+                combinedTextLower = "do you want to uninstall aegis shield? cancel ok",
+                packageName = "com.miui.home",
+                isDeviceAdminActive = true
+            )
+        )
+        assertTrue(
+            ContentFilterEngine.isAegisUninstallOrTamperText(
+                combinedTextLower = "aegis shield ok cancel",
+                packageName = "com.google.android.packageinstaller",
+                isDeviceAdminActive = false
+            )
+        )
+        assertTrue(
+            ContentFilterEngine.isAegisUninstallOrTamperText(
+                combinedTextLower = "aegis shield deactivate this device admin app",
+                packageName = "com.android.settings",
+                isDeviceAdminActive = true
+            )
+        )
+
+        // Initial Device Admin activation screen MUST remain allowed when admin is not yet active
+        assertFalse(
+            ContentFilterEngine.isAegisUninstallOrTamperText(
+                combinedTextLower = "activate this device admin app aegis shield",
+                packageName = "com.android.settings",
+                isDeviceAdminActive = false
+            )
+        )
+
+        // Uninstalling a different app MUST NOT trigger Aegis tamper guard
+        assertFalse(
+            ContentFilterEngine.isAegisUninstallOrTamperText(
+                combinedTextLower = "do you want to uninstall candy crush?",
+                packageName = "com.google.android.packageinstaller",
+                isDeviceAdminActive = true
+            )
+        )
+    }
+
+    @Test
+    fun instagramInfluencerCleanNameVideoAndGridDetectionInStrictMode() {
+        // 1. Clean influencer name / zero explicit text, but high revealing viewport + central skin -> UNSAFE
+        val revealingInfluencerVideo = VisualFrameFeatures(
+            skinPixelRatio = 0.42f,
+            centralSkinClusterRatio = 0.58f,
+            averageLuma = 0.60f,
+            frameHash = 777001L,
+            mediaViewportSkinRatio = 0.52f,
+            peakGridCellSkinRatio = 0.72f
+        )
+        val highExposureVerdict = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "instagram",
+                captionText = "@maya_vlogs new summer clip",
+                visualFeatures = revealingInfluencerVideo,
+                isSponsoredOrRecommended = false,
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.UNSAFE, highExposureVerdict.riskLevel)
+
+        // 2. Instagram 3-column profile/search grid: overall frame skin is low, single cell is revealing -> SUSPICIOUS
+        val profileGridOneRevealingThumb = VisualFrameFeatures(
+            skinPixelRatio = 0.14f,
+            centralSkinClusterRatio = 0.12f,
+            averageLuma = 0.65f,
+            frameHash = 777002L,
+            mediaViewportSkinRatio = 0.18f,
+            peakGridCellSkinRatio = 0.64f
+        )
+        val gridVerdict = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "instagram",
+                captionText = "@maya_vlogs Posts Reels Tagged",
+                visualFeatures = profileGridOneRevealingThumb,
+                isSponsoredOrRecommended = false,
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.SUSPICIOUS, gridVerdict.riskLevel)
+
+        // 3. Provocative emoji cluster + influencer bio cue without explicit keywords -> UNSAFE in strict mode
+        val emojiBioVerdict = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "instagram",
+                captionText = "New reel 💦🍑🔥 check link in bio for exclusive content",
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.UNSAFE, emojiBioVerdict.riskLevel)
+
+        // 4. Clean influencer post with normal non-revealing visual frame -> SAFE
+        val cleanFrame = VisualFrameFeatures(
+            skinPixelRatio = 0.08f,
+            centralSkinClusterRatio = 0.05f,
+            averageLuma = 0.55f,
+            frameHash = 777003L,
+            mediaViewportSkinRatio = 0.08f,
+            peakGridCellSkinRatio = 0.12f
+        )
+        val cleanVerdict = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "instagram",
+                captionText = "@maya_vlogs coffee shop vlog in Islamabad",
+                visualFeatures = cleanFrame,
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.SAFE, cleanVerdict.riskLevel)
+    }
+
+    @Test
+    fun visualFrameAnalyzerPeakGridCellDetectsSingleRevealingThumbnailInProfileGrid() {
+        val w = 36
+        val h = 36
+        // Sky-blue background with warm human skin tone ONLY in top-left media viewport cell (x: 0..11, y: 5..12)
+        val pixels = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            if (x in 0..11 && y in 5..12) {
+                0xFFE0AC69.toInt()
+            } else {
+                0xFF3399FF.toInt()
+            }
+        }
+        val features = VisualFrameAnalyzer.analyzePixels(pixels, w, h)
+        assertTrue("Overall skin ratio should stay low (< 0.20)", features.skinPixelRatio < 0.20f)
+        assertTrue("Peak 3x3 grid cell skin ratio should catch single revealing thumbnail (> 0.70)", features.peakGridCellSkinRatio > 0.70f)
+    }
+
+    @Test
+    fun instagramProfileReelsAndLiteBlockedWhileStoriesStayAllowed() {
+        assertEquals(
+            "Instagram Reels",
+            ContentFilterEngine.matchBlockedShortVideoSurface(
+                packageName = "com.instagram.android",
+                viewIdLower = "com.instagram.android:id/clips_profile_grid",
+                contentDescLower = "",
+                textLower = "",
+                isSelected = false
+            )
+        )
+        assertEquals(
+            "Instagram Reels",
+            ContentFilterEngine.matchBlockedShortVideoSurface(
+                packageName = "com.instagram.android",
+                viewIdLower = "com.instagram.android:id/serp_reels_tab",
+                contentDescLower = "",
+                textLower = "",
+                isSelected = false
+            )
+        )
+        assertEquals(
+            "Instagram Reels",
+            ContentFilterEngine.matchBlockedShortVideoSurface(
+                packageName = "com.instagram.lite",
+                viewIdLower = "com.instagram.lite:id/clips_viewer",
+                contentDescLower = "",
+                textLower = "",
+                isSelected = false
+            )
+        )
+        assertEquals(
+            null,
+            ContentFilterEngine.matchBlockedShortVideoSurface(
+                packageName = "com.instagram.android",
+                viewIdLower = "com.instagram.android:id/reel_viewer_root",
+                contentDescLower = "",
+                textLower = "",
+                isSelected = false
+            )
+        )
+    }
+
+    @Test
+    fun customKeywordBoundaryMatchesLaterStandaloneTokenAndTranssionLauncherCaseInsensitive() {
+        val prevSnapshot = ContentFilterEngine.currentSnapshot()
+        try {
+            ContentFilterEngine.updateSnapshot(
+                blockAdultSites = true,
+                blockAdultKeywords = true,
+                blockAdultTlds = true,
+                enforceSafeSearch = true,
+                customRules = listOf(
+                    com.example.data.local.CustomRuleEntity(
+                        id = 1L,
+                        pattern = "maya",
+                        type = com.example.data.local.RuleTypes.KEYWORD
+                    )
+                ),
+                enabledPlatforms = emptySet(),
+                strictLockArmed = false,
+                permanentLockArmed = false
+            )
+
+            // Previously failed because "ramayana" matched indexOf("maya") first and exited early
+            assertTrue(ContentFilterEngine.evaluateSearchOrUrl("ramayana story @maya").blocked)
+            assertTrue(ContentFilterEngine.evaluateVisibleContentHeader("ramayana @maya reels").blocked)
+            // Substring-only occurrence MUST still NOT false-positive
+            assertFalse(ContentFilterEngine.evaluateSearchOrUrl("ramayana history lecture").blocked)
+            assertTrue(ContentFilterEngine.isAntiUninstallSurfacePackage("com.transsion.XOSLauncher"))
+        } finally {
+            ContentFilterEngine.updateSnapshot(
+                blockAdultSites = prevSnapshot.blockAdultSites,
+                blockAdultKeywords = prevSnapshot.blockAdultKeywords,
+                blockAdultTlds = prevSnapshot.blockAdultTlds,
+                enforceSafeSearch = prevSnapshot.enforceSafeSearch,
+                customRules = emptyList(),
+                enabledPlatforms = prevSnapshot.enabledPlatforms,
+                strictLockArmed = prevSnapshot.strictLockArmed,
+                permanentLockArmed = prevSnapshot.permanentLockArmed,
+                aiSocialShieldEnabled = prevSnapshot.aiSocialShieldEnabled,
+                strictSocialAiMode = prevSnapshot.strictSocialAiMode,
+                onDeviceVisualSamplingEnabled = prevSnapshot.onDeviceVisualSamplingEnabled
+            )
+        }
     }
 }

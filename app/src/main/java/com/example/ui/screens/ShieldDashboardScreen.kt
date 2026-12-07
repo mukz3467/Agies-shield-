@@ -49,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.components.Aegis3DCard
+import com.example.ui.components.AiSocialContentShieldSection
 import com.example.ui.components.Shield3DCenterpiece
 import com.example.ui.components.StatusPill3D
 import com.example.ui.components.Tactile3DButton
@@ -72,6 +73,11 @@ fun ShieldDashboardScreen(
     onRequestDeviceAdmin: () -> Unit,
     onOpenUrgeReset: () -> Unit,
     onOpenUninstallGate: () -> Unit,
+    onToggleStrictSocialAi: (Boolean) -> Unit,
+    onToggleOnDeviceVision: (Boolean) -> Unit,
+    onOpenPlatformSafetyGuide: () -> Unit,
+    onAddBlockedHandle: (String) -> Unit,
+    onDeleteBlockedRule: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val permanentLocked = uiState.settings.permanentLockEnabled
@@ -265,6 +271,18 @@ fun ShieldDashboardScreen(
                     testTagName = "layer_admin_row"
                 )
             }
+        }
+
+        // AI Social Media Content Shield Section
+        item {
+            AiSocialContentShieldSection(
+                uiState = uiState,
+                onToggleStrictSocialAi = onToggleStrictSocialAi,
+                onToggleOnDeviceVision = onToggleOnDeviceVision,
+                onOpenPlatformSafetyGuide = onOpenPlatformSafetyGuide,
+                onAddBlockedHandle = onAddBlockedHandle,
+                onDeleteBlockedRule = onDeleteBlockedRule
+            )
         }
 
         // Emergency Urge Reset 3D Grounding Card

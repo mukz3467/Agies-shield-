@@ -73,11 +73,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.local.RuleTypes
 import com.example.service.AegisAccessibilityService
 import com.example.service.AegisVpnService
 import com.example.service.SystemGuardChecker
 import com.example.ui.components.AccessibilityDisclosureDialog
 import com.example.ui.components.Aegis3DCard
+import com.example.ui.components.PlatformSafetySettingsDialog
 import com.example.ui.components.Tactile3DButton
 import com.example.ui.components.UrgeResetBreathingDialog
 import com.example.ui.components.rememberDeviceTilt3D
@@ -132,6 +134,7 @@ fun AegisShieldApp(
     var showPermanentConfirmDialog by remember { mutableStateOf(false) }
     var showUnbreakableBoostDialog by remember { mutableStateOf(false) }
     var showUrgeReset by remember { mutableStateOf(false) }
+    var showPlatformSafetyGuide by remember { mutableStateOf(false) }
     var showUninstallGate by rememberSaveable { mutableStateOf(false) }
 
     // Tracks 1-Tap Auto-Arm Sequence across all 3 Android system layers
@@ -379,7 +382,23 @@ fun AegisShieldApp(
                     onBack = { showUninstallGate = false },
                     onSavePassword = { pwd -> viewModel.setUninstallPassword(pwd) },
                     onVerifyPassword = { pwd -> viewModel.verifyPin(pwd) },
-                    onStart48HourTimer = { viewModel.startUninstallCooldown48h() },
+                    onStart48HourTimer = {
+                        viewModel.startUninstallCooldown48h()
+                        if (!SystemGuardChecker.isDeviceAdminActive(context)) {
+                            requestDeviceAdminActivation()
+                        } else if (!SystemGuardChecker.isAccessibilityEnabled(context)) {
+                            showAccessibilityDisclosure = true
+                        }
+                    },
+                    onArmOsAntiUninstallGuards = {
+                        if (!SystemGuardChecker.isDeviceAdminActive(context)) {
+                            requestDeviceAdminActivation()
+                        } else if (!SystemGuardChecker.isAccessibilityEnabled(context)) {
+                            showAccessibilityDisclosure = true
+                        } else {
+                            viewModel.showBanner("OS Anti-Uninstall Guards (2/2) Active")
+                        }
+                    },
                     onTurnOffAntiUninstall = { viewModel.disarmAntiUninstallForRemoval() },
                     onReEnableProtection = {
                         viewModel.activatePermanentIroncladLock()
@@ -397,7 +416,12 @@ fun AegisShieldApp(
                     onRequestAccessibility = { handleRequestAccessibility() },
                     onRequestDeviceAdmin = { handleRequestDeviceAdmin() },
                     onOpenUrgeReset = { showUrgeReset = true },
-                    onOpenUninstallGate = { showUninstallGate = true }
+                    onOpenUninstallGate = { showUninstallGate = true },
+                    onToggleStrictSocialAi = { enabled -> viewModel.setStrictSocialAiMode(enabled) },
+                    onToggleOnDeviceVision = { enabled -> viewModel.setOnDeviceVisualSampling(enabled) },
+                    onOpenPlatformSafetyGuide = { showPlatformSafetyGuide = true },
+                    onAddBlockedHandle = { handle -> viewModel.addCustomRule(handle, RuleTypes.KEYWORD) },
+                    onDeleteBlockedRule = { id -> viewModel.deleteCustomRule(id) }
                 )
             }
 
@@ -640,6 +664,23 @@ fun AegisShieldApp(
         UrgeResetBreathingDialog(
             streakText = uiState.cleanStreakFormatted,
             onDismiss = { showUrgeReset = false }
+        )
+    }
+
+    if (showPlatformSafetyGuide) {
+        PlatformSafetySettingsDialog(
+            onLaunchPlatformApp = { item ->
+                val launchIntent = item.packageNames.firstNotNullOfOrNull { pkgName ->
+                    context.packageManager.getLaunchIntentForPackage(pkgName)
+                }
+                if (launchIntent != null) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(launchIntent) }
+                } else {
+                    viewModel.showBanner("${item.platformName} is not installed on this device")
+                }
+            },
+            onDismiss = { showPlatformSafetyGuide = false }
         )
     }
 }

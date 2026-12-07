@@ -119,16 +119,10 @@ class AegisVpnService : VpnService() {
         vpnJob?.cancel()
         vpnJob = serviceScope.launch {
             var localPfd: ParcelFileDescriptor? = null
+            var settingsCollectorJob: Job? = null
             try {
                 val settings = repository.settingsFlow.first()
                 activeUpstreamDns = settings.dnsProvider
-
-                // Also observe DNS provider changes while running
-                launch {
-                    repository.settingsFlow.collect { updated ->
-                        activeUpstreamDns = updated.dnsProvider
-                    }
-                }
 
                 tunInterface?.close()
                 val builder = Builder()
@@ -152,6 +146,7 @@ class AegisVpnService : VpnService() {
                 if (pfd == null) {
                     Log.w(TAG, "Failed to establish local VPN interface")
                     _isRunning.value = false
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return@launch
                 }
@@ -161,6 +156,13 @@ class AegisVpnService : VpnService() {
                 _isRunning.value = true
                 registerNetworkSwitchCallback()
                 repository.setVpnDesiredActive(true)
+
+                // Observe DNS provider changes only while TUN is active
+                settingsCollectorJob = launch {
+                    repository.settingsFlow.collect { updated ->
+                        activeUpstreamDns = updated.dnsProvider
+                    }
+                }
 
                 val input = FileInputStream(pfd.fileDescriptor)
                 val output = FileOutputStream(pfd.fileDescriptor)
@@ -209,6 +211,7 @@ class AegisVpnService : VpnService() {
             } catch (e: Exception) {
                 Log.e(TAG, "VPN firewall loop interrupted", e)
             } finally {
+                settingsCollectorJob?.cancel()
                 if (localPfd != null && tunInterface === localPfd) {
                     runCatching { localPfd.close() }
                     tunInterface = null

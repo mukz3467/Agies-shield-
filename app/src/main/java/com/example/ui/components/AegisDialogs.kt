@@ -130,10 +130,11 @@ fun AccessibilityDisclosureDialog(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                DisclosurePoint("Inspects search & URL fields in protected apps to block explicit queries instantly.")
+                DisclosurePoint("Inspects search, URL fields, captions, hashtags & recommendation cards in protected apps to block explicit or suggestive content.")
+                DisclosurePoint("Runs throttled on-device ML Kit OCR & image analysis (Android 11+) to conceal suspicious or sexualized video cards without saving or uploading screenshots.")
                 DisclosurePoint("Auto-exits Reels, Explore, Shorts & Spotlight feeds 24/7 while keeping Chats & normal videos working.")
                 DisclosurePoint("Prevents accidental disabling in Settings while your Strict Vault Lock is armed.")
-                DisclosurePoint("100% On-Device Privacy: Zero text, history, or personal data ever leaves your phone.")
+                DisclosurePoint("100% On-Device Privacy: Zero screenshots, text, history, or personal data ever leaves your phone.")
             }
 
             Spacer(Modifier.height(20.dp))

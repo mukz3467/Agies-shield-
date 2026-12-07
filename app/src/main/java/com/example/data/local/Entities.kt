@@ -13,6 +13,8 @@ object ShieldLayers {
     const val APP_SEARCH_GUARD = "In-App Search Guard"
     const val SHORT_VIDEO_GUARD = "Reels / Shorts Feed Guard"
     const val TAMPER_GUARD = "Vault Tamper Guard"
+    const val AI_FEED_BLOCKED = "AI Content Shield (Blocked)"
+    const val AI_FEED_SUSPICIOUS = "AI Content Shield (Suspicious)"
 }
 
 @Entity(tableName = "custom_rules")

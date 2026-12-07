@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -64,6 +65,24 @@ import com.example.ui.theme.PureWhite
  */
 class BlockedInterventionActivity : ComponentActivity() {
 
+    private var platformName by mutableStateOf("Protected App")
+    private var layer by mutableStateOf("In-App Search Guard")
+    private var rule by mutableStateOf("Adult Content Filter")
+    private var isNightGuard by mutableStateOf(false)
+
+    private fun updateFromIntent(sourceIntent: Intent?) {
+        platformName = sourceIntent?.getStringExtra(EXTRA_PLATFORM_NAME) ?: "Protected App"
+        layer = sourceIntent?.getStringExtra(EXTRA_LAYER) ?: "In-App Search Guard"
+        rule = sourceIntent?.getStringExtra(EXTRA_RULE) ?: "Adult Content Filter"
+        isNightGuard = ContentFilterEngine.isNightStrictWindowNow()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        updateFromIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -77,11 +96,8 @@ class BlockedInterventionActivity : ComponentActivity() {
             )
         )
 
-        val platformName = intent.getStringExtra(EXTRA_PLATFORM_NAME) ?: "Protected App"
-        val layer = intent.getStringExtra(EXTRA_LAYER) ?: "In-App Search Guard"
-        val rule = intent.getStringExtra(EXTRA_RULE) ?: "Adult Content Filter"
+        updateFromIntent(intent)
         val repository = AegisRepository.getInstance(applicationContext)
-        val isNightGuard = ContentFilterEngine.isNightStrictWindowNow()
 
         setContent {
             AegisShieldTheme {

@@ -31,8 +31,15 @@ class AegisRepository(
     val customRulesFlow: Flow<List<CustomRuleEntity>> = dao.observeCustomRules()
     val recentBlockEventsFlow: Flow<List<BlockEventEntity>> = dao.observeRecentBlockEvents()
     val totalBlockedCountFlow: Flow<Int> = dao.observeTotalBlockedCount()
+    val aiBlockedCountFlow: Flow<Int> = dao.observeAiBlockedCount()
+    val aiSuspiciousCountFlow: Flow<Int> = dao.observeAiSuspiciousCount()
 
     init {
+        // Synchronously prime strict/permanent lock flags on cold start before DataStore emits
+        ContentFilterEngine.bootstrapLockStateSync(
+            strictArmed = prefs.isAntiUninstallArmedSync(),
+            permanentArmed = prefs.isPermanentLockArmedSync()
+        )
         scope.launch {
             seedPlatformsIfNeeded()
             prefs.ensureStreakInitialized()
@@ -50,7 +57,10 @@ class AegisRepository(
                     customRules = customRules,
                     enabledPlatforms = enabledSet,
                     strictLockArmed = settings.isVaultLocked,
-                    permanentLockArmed = settings.permanentLockEnabled
+                    permanentLockArmed = settings.permanentLockEnabled,
+                    aiSocialShieldEnabled = settings.aiSocialShieldEnabled,
+                    strictSocialAiMode = settings.strictSocialAiMode,
+                    onDeviceVisualSamplingEnabled = settings.onDeviceVisualSamplingEnabled
                 )
             }.collect { }
         }
@@ -190,6 +200,19 @@ class AegisRepository(
 
     suspend fun setAccessibilityDisclosureAccepted(accepted: Boolean) {
         prefs.setAccessibilityDisclosureAccepted(accepted)
+    }
+
+    suspend fun setAiSocialShieldEnabled(enabled: Boolean) {
+        if (!enabled && ContentFilterEngine.isPermanentLockArmed()) return
+        prefs.setAiSocialShieldEnabled(enabled)
+    }
+
+    suspend fun setStrictSocialAiMode(enabled: Boolean) {
+        prefs.setStrictSocialAiMode(enabled)
+    }
+
+    suspend fun setOnDeviceVisualSamplingEnabled(enabled: Boolean) {
+        prefs.setOnDeviceVisualSamplingEnabled(enabled)
     }
 
     private fun hashPin(pin: String): String {

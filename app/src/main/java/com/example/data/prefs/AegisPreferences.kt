@@ -29,19 +29,54 @@ data class AegisSettings(
     val permanentLockEnabled: Boolean = false,
     val streakStartMs: Long = 0L,
     val accessibilityDisclosureAccepted: Boolean = false,
-    val uninstallUnlockAtMs: Long = 0L
+    val uninstallUnlockAtMs: Long = 0L,
+    val aiSocialShieldEnabled: Boolean = true,
+    val strictSocialAiMode: Boolean = true,
+    val onDeviceVisualSamplingEnabled: Boolean = true
 ) {
     val isTimedLockActive: Boolean
         get() = strictLockUntilMs > System.currentTimeMillis()
+
+    val isUninstallCooldownActive: Boolean
+        get() = uninstallUnlockAtMs > System.currentTimeMillis()
 
     val hasPinSet: Boolean
         get() = pinHash.isNotEmpty()
 
     val isVaultLocked: Boolean
-        get() = permanentLockEnabled || (strictLockEnabled && (isTimedLockActive || hasPinSet))
+        get() = permanentLockEnabled ||
+            isUninstallCooldownActive ||
+            (strictLockEnabled && (isTimedLockActive || hasPinSet))
 }
 
 class AegisPreferences(private val context: Context) {
+
+    private val syncPrefs by lazy {
+        context.applicationContext.getSharedPreferences(SYNC_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    fun isAntiUninstallArmedSync(): Boolean {
+        val permanent = syncPrefs.getBoolean(SYNC_KEY_PERMANENT, false)
+        val strict = syncPrefs.getBoolean(SYNC_KEY_STRICT, false)
+        val cooldownUntil = syncPrefs.getLong(SYNC_KEY_COOLDOWN_UNTIL, 0L)
+        return permanent || strict || cooldownUntil > System.currentTimeMillis()
+    }
+
+    fun isPermanentLockArmedSync(): Boolean {
+        return syncPrefs.getBoolean(SYNC_KEY_PERMANENT, false)
+    }
+
+    private fun mirrorSyncLockState(
+        permanent: Boolean? = null,
+        strict: Boolean? = null,
+        cooldownUntilMs: Long? = null
+    ) {
+        syncPrefs.edit().apply {
+            permanent?.let { putBoolean(SYNC_KEY_PERMANENT, it) }
+            strict?.let { putBoolean(SYNC_KEY_STRICT, it) }
+            cooldownUntilMs?.let { putLong(SYNC_KEY_COOLDOWN_UNTIL, it) }
+        }.apply()
+    }
 
     private object Keys {
         val VPN_DESIRED_ACTIVE = booleanPreferencesKey("vpn_desired_active")
@@ -57,6 +92,9 @@ class AegisPreferences(private val context: Context) {
         val STREAK_START_MS = longPreferencesKey("streak_start_ms")
         val ACCESSIBILITY_DISCLOSURE = booleanPreferencesKey("accessibility_disclosure")
         val UNINSTALL_UNLOCK_AT_MS = longPreferencesKey("uninstall_unlock_at_ms")
+        val AI_SOCIAL_SHIELD_ENABLED = booleanPreferencesKey("ai_social_shield_enabled")
+        val STRICT_SOCIAL_AI_MODE = booleanPreferencesKey("strict_social_ai_mode")
+        val ON_DEVICE_VISUAL_SAMPLING_ENABLED = booleanPreferencesKey("on_device_visual_sampling_enabled")
     }
 
     val settingsFlow: Flow<AegisSettings> = context.aegisDataStore.data.map { prefs ->
@@ -75,7 +113,10 @@ class AegisPreferences(private val context: Context) {
             permanentLockEnabled = prefs[Keys.PERMANENT_LOCK_ENABLED] ?: false,
             streakStartMs = prefs[Keys.STREAK_START_MS] ?: 0L,
             accessibilityDisclosureAccepted = prefs[Keys.ACCESSIBILITY_DISCLOSURE] ?: false,
-            uninstallUnlockAtMs = prefs[Keys.UNINSTALL_UNLOCK_AT_MS] ?: 0L
+            uninstallUnlockAtMs = prefs[Keys.UNINSTALL_UNLOCK_AT_MS] ?: 0L,
+            aiSocialShieldEnabled = prefs[Keys.AI_SOCIAL_SHIELD_ENABLED] ?: true,
+            strictSocialAiMode = prefs[Keys.STRICT_SOCIAL_AI_MODE] ?: true,
+            onDeviceVisualSamplingEnabled = prefs[Keys.ON_DEVICE_VISUAL_SAMPLING_ENABLED] ?: true
         )
     }
 
@@ -114,6 +155,7 @@ class AegisPreferences(private val context: Context) {
      * so protection cannot be paused, downgraded, or reset.
      */
     suspend fun activatePermanentIroncladLock() {
+        mirrorSyncLockState(permanent = true, strict = true, cooldownUntilMs = 0L)
         context.aegisDataStore.edit { prefs ->
             prefs[Keys.PERMANENT_LOCK_ENABLED] = true
             prefs[Keys.STRICT_LOCK_ENABLED] = true
@@ -130,28 +172,38 @@ class AegisPreferences(private val context: Context) {
     }
 
     suspend fun setUninstallPasswordHash(passwordHash: String) {
+        mirrorSyncLockState(strict = true)
         context.aegisDataStore.edit { prefs ->
             prefs[Keys.PIN_HASH] = passwordHash
+            prefs[Keys.STRICT_LOCK_ENABLED] = true
         }
     }
 
     suspend fun startUninstallCooldown48h() {
+        val candidateUnlockAt = System.currentTimeMillis() + UNINSTALL_COOLDOWN_48H_MS
+        var effectiveUnlockAt = candidateUnlockAt
         context.aegisDataStore.edit { prefs ->
             val currentUnlock = prefs[Keys.UNINSTALL_UNLOCK_AT_MS] ?: 0L
+            prefs[Keys.STRICT_LOCK_ENABLED] = true
             if (currentUnlock <= 0L) {
-                prefs[Keys.UNINSTALL_UNLOCK_AT_MS] =
-                    System.currentTimeMillis() + UNINSTALL_COOLDOWN_48H_MS
+                prefs[Keys.UNINSTALL_UNLOCK_AT_MS] = candidateUnlockAt
+                effectiveUnlockAt = candidateUnlockAt
+            } else {
+                effectiveUnlockAt = currentUnlock
             }
         }
+        mirrorSyncLockState(strict = true, cooldownUntilMs = effectiveUnlockAt)
     }
 
     suspend fun cancelUninstallCooldown() {
+        mirrorSyncLockState(cooldownUntilMs = 0L)
         context.aegisDataStore.edit { prefs ->
             prefs[Keys.UNINSTALL_UNLOCK_AT_MS] = 0L
         }
     }
 
     suspend fun enableStrictPinLock(pinHash: String) {
+        mirrorSyncLockState(strict = true)
         context.aegisDataStore.edit { prefs ->
             prefs[Keys.PIN_HASH] = pinHash
             prefs[Keys.STRICT_LOCK_ENABLED] = true
@@ -159,6 +211,7 @@ class AegisPreferences(private val context: Context) {
     }
 
     suspend fun enableTimedLock(durationMs: Long) {
+        mirrorSyncLockState(strict = true)
         context.aegisDataStore.edit { prefs ->
             prefs[Keys.STRICT_LOCK_UNTIL_MS] = System.currentTimeMillis() + durationMs
             prefs[Keys.STRICT_LOCK_ENABLED] = true
@@ -168,6 +221,7 @@ class AegisPreferences(private val context: Context) {
     suspend fun disableStrictLock() {
         context.aegisDataStore.edit { prefs ->
             if (prefs[Keys.PERMANENT_LOCK_ENABLED] == true) return@edit
+            mirrorSyncLockState(strict = false)
             prefs[Keys.STRICT_LOCK_ENABLED] = false
             prefs[Keys.STRICT_LOCK_UNTIL_MS] = 0L
             prefs[Keys.PIN_HASH] = ""
@@ -179,6 +233,7 @@ class AegisPreferences(private val context: Context) {
      * cooldown timer and turns OFF Anti-Uninstall Protection.
      */
     suspend fun disarmForUninstall() {
+        mirrorSyncLockState(permanent = false, strict = false, cooldownUntilMs = 0L)
         context.aegisDataStore.edit { prefs ->
             prefs[Keys.PERMANENT_LOCK_ENABLED] = false
             prefs[Keys.STRICT_LOCK_ENABLED] = false
@@ -190,6 +245,10 @@ class AegisPreferences(private val context: Context) {
 
     companion object {
         const val UNINSTALL_COOLDOWN_48H_MS = 48L * 60L * 60L * 1000L
+        private const val SYNC_PREFS_NAME = "aegis_lock_sync_prefs"
+        private const val SYNC_KEY_PERMANENT = "permanent_lock_armed"
+        private const val SYNC_KEY_STRICT = "strict_lock_armed"
+        private const val SYNC_KEY_COOLDOWN_UNTIL = "uninstall_cooldown_until_ms"
     }
 
     suspend fun resetStreak() {
@@ -202,6 +261,24 @@ class AegisPreferences(private val context: Context) {
     suspend fun setAccessibilityDisclosureAccepted(accepted: Boolean) {
         context.aegisDataStore.edit { prefs ->
             prefs[Keys.ACCESSIBILITY_DISCLOSURE] = accepted
+        }
+    }
+
+    suspend fun setAiSocialShieldEnabled(enabled: Boolean) {
+        context.aegisDataStore.edit { prefs ->
+            prefs[Keys.AI_SOCIAL_SHIELD_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setStrictSocialAiMode(enabled: Boolean) {
+        context.aegisDataStore.edit { prefs ->
+            prefs[Keys.STRICT_SOCIAL_AI_MODE] = enabled
+        }
+    }
+
+    suspend fun setOnDeviceVisualSamplingEnabled(enabled: Boolean) {
+        context.aegisDataStore.edit { prefs ->
+            prefs[Keys.ON_DEVICE_VISUAL_SAMPLING_ENABLED] = enabled
         }
     }
 }

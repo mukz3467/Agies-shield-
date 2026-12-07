@@ -39,6 +39,8 @@ data class AegisUiState(
     val customRules: List<CustomRuleEntity> = emptyList(),
     val recentBlocks: List<BlockEventEntity> = emptyList(),
     val totalBlockedCount: Int = 0,
+    val aiBlockedCount: Int = 0,
+    val aiSuspiciousCount: Int = 0,
     val nowEpochMs: Long = System.currentTimeMillis(),
     val testQueryInput: String = "",
     val testQueryResult: FilterMatchResult? = null,
@@ -58,6 +60,9 @@ data class AegisUiState(
 
     val isFullyIronclad: Boolean
         get() = settings.permanentLockEnabled && isVpnRunning && isAccessibilityEnabled && isDeviceAdminActive
+
+    val isAiSocialShieldActive: Boolean
+        get() = isAccessibilityEnabled && settings.aiSocialShieldEnabled
 
     val cleanStreakDurationMs: Long
         get() = if (settings.streakStartMs > 0L) {
@@ -95,6 +100,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private val testQueryFlow = MutableStateFlow("")
     private val bannerFlow = MutableStateFlow<String?>(null)
 
+    private val aiMetricsFlow = combine(
+        repository.aiBlockedCountFlow,
+        repository.aiSuspiciousCountFlow
+    ) { blocked, suspicious ->
+        blocked to suspicious
+    }
+
     private val coreDataFlow = combine(
         repository.settingsFlow,
         repository.platformRulesFlow,
@@ -120,13 +132,20 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private val uiExtrasFlow = combine(
+        systemStatusTick,
+        testQueryFlow,
+        bannerFlow,
+        aiMetricsFlow
+    ) { nowMs, testQuery, banner, aiMetrics ->
+        UiExtrasBundle(nowMs, testQuery, banner, aiMetrics.first, aiMetrics.second)
+    }
+
     val uiState: StateFlow<AegisUiState> = combine(
         coreDataFlow,
         liveSystemFlow,
-        systemStatusTick,
-        testQueryFlow,
-        bannerFlow
-    ) { core, sys, nowMs, testQuery, banner ->
+        uiExtrasFlow
+    ) { core, sys, extras ->
         val ruleByKey = core.platformRules.associateBy { it.platformKey }
         val platformItems = ProtectedPlatform.entries.map { platform ->
             val entity = ruleByKey[platform.key]
@@ -138,8 +157,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        val testResult = if (testQuery.trim().length >= 2) {
-            ContentFilterEngine.evaluateSearchOrUrl(testQuery)
+        val testResult = if (extras.testQuery.trim().length >= 2) {
+            ContentFilterEngine.evaluateSearchOrUrl(extras.testQuery)
         } else {
             null
         }
@@ -153,10 +172,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             customRules = core.customRules,
             recentBlocks = core.recentBlocks,
             totalBlockedCount = core.totalBlocked,
-            nowEpochMs = nowMs,
-            testQueryInput = testQuery,
+            aiBlockedCount = extras.aiBlockedCount,
+            aiSuspiciousCount = extras.aiSuspiciousCount,
+            nowEpochMs = extras.nowEpochMs,
+            testQueryInput = extras.testQuery,
             testQueryResult = testResult,
-            statusBannerMessage = banner
+            statusBannerMessage = extras.banner
         )
     }.stateIn(
         scope = viewModelScope,
@@ -366,6 +387,32 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setStrictSocialAiMode(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setStrictSocialAiMode(enabled)
+            showBanner(
+                if (enabled) {
+                    "Strict AI Social Filter ON — uncertain recommendations prioritized for blocking"
+                } else {
+                    "Balanced AI Social Filter active"
+                }
+            )
+        }
+    }
+
+    fun setOnDeviceVisualSampling(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setOnDeviceVisualSamplingEnabled(enabled)
+            showBanner(
+                if (enabled) {
+                    "On-Device ML Kit Vision & OCR frame sampling enabled"
+                } else {
+                    "Text & metadata-only AI filtering active (Vision paused)"
+                }
+            )
+        }
+    }
+
     fun showBanner(message: String) {
         bannerFlow.value = message
         viewModelScope.launch {
@@ -389,5 +436,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val accessibilityEnabled: Boolean,
         val deviceAdminActive: Boolean,
         val installedMap: Map<String, Boolean>
+    )
+
+    private data class UiExtrasBundle(
+        val nowEpochMs: Long,
+        val testQuery: String,
+        val banner: String?,
+        val aiBlockedCount: Int,
+        val aiSuspiciousCount: Int
     )
 }

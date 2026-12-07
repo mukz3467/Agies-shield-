@@ -71,6 +71,7 @@ fun UninstallGateScreen(
     onSavePassword: (String) -> Unit,
     onVerifyPassword: (String) -> Boolean,
     onStart48HourTimer: () -> Unit,
+    onArmOsAntiUninstallGuards: () -> Unit,
     onTurnOffAntiUninstall: () -> Unit,
     onReEnableProtection: () -> Unit,
     onLaunchSystemUninstall: () -> Unit,
@@ -110,7 +111,7 @@ fun UninstallGateScreen(
     }
 
     val hasPasswordSet = uiState.settings.hasPinSet
-    val isAntiUninstallOn = uiState.settings.permanentLockEnabled || uiState.isDeviceAdminActive
+    val isAntiUninstallOn = uiState.settings.isVaultLocked || uiState.isDeviceAdminActive
 
     Column(
         modifier = modifier
@@ -147,9 +148,55 @@ fun UninstallGateScreen(
             )
         }
 
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(16.dp))
 
         if (!isUnlocked) {
+            val osGuardsActive = uiState.isDeviceAdminActive && uiState.isAccessibilityEnabled
+            if (!osGuardsActive) {
+                Aegis3DCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 600.dp)
+                        .testTag("os_anti_uninstall_warning_card"),
+                    contentPadding = PaddingValues(18.dp)
+                ) {
+                    Text(
+                        text = "ENABLE OS ANTI-UNINSTALL GUARD",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = CrimsonAlert,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = buildString {
+                            append("Without Android Device Admin & Accessibility ON, Android lets the app uninstall directly. Missing: ")
+                            val missing = mutableListOf<String>()
+                            if (!uiState.isDeviceAdminActive) missing.add("Device Admin")
+                            if (!uiState.isAccessibilityEnabled) missing.add("Accessibility Guard")
+                            append(missing.joinToString(" + "))
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkBlack,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Tactile3DButton(
+                        text = if (!uiState.isDeviceAdminActive) {
+                            "ENABLE DEVICE ADMIN BLOCK"
+                        } else {
+                            "ENABLE ACCESSIBILITY BLOCK"
+                        },
+                        icon = Icons.Filled.Shield,
+                        onClick = onArmOsAntiUninstallGuards,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTagName = "arm_os_anti_uninstall_button"
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+
             // OPTION 1: TRUSTED PASSWORD CARD
             Aegis3DCard(
                 modifier = Modifier

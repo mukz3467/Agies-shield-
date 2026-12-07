@@ -51,6 +51,12 @@ interface AegisDao {
     @Query("SELECT COUNT(*) FROM block_events WHERE timestamp >= :sinceEpochMs")
     fun observeBlockedCountSince(sinceEpochMs: Long): Flow<Int>
 
+    @Query("SELECT COUNT(*) FROM block_events WHERE layer = 'AI Content Shield (Blocked)'")
+    fun observeAiBlockedCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM block_events WHERE layer = 'AI Content Shield (Suspicious)'")
+    fun observeAiSuspiciousCount(): Flow<Int>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBlockEvent(event: BlockEventEntity)
 

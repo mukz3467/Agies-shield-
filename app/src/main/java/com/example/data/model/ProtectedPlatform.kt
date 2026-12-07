@@ -38,8 +38,8 @@ enum class ProtectedPlatform(
         key = "instagram",
         displayName = "Instagram",
         category = "Social",
-        protectionSummary = "Explore & search query guard + Link DNS",
-        packages = listOf("com.instagram.android"),
+        protectionSummary = "AI Feed + Explore & Reels guard + Link DNS",
+        packages = listOf("com.instagram.android", "com.instagram.lite"),
         accentColor = Color(0xFFE1306C)
     ),
     TIKTOK(
@@ -70,14 +70,18 @@ enum class ProtectedPlatform(
         key = "other_browsers",
         displayName = "Other Browsers",
         category = "Browsers",
-        protectionSummary = "Firefox, Brave, Edge, Opera, Samsung Web",
+        protectionSummary = "Firefox, Brave, Edge, Opera, Samsung, DuckDuckGo, Vivaldi, Kiwi",
         packages = listOf(
             "org.mozilla.firefox",
             "com.brave.browser",
             "com.opera.browser",
             "com.microsoft.emmx",
             "com.sec.android.app.sbrowser",
-            "com.duckduckgo.mobile.android"
+            "com.duckduckgo.mobile.android",
+            "com.vivaldi.browser",
+            "com.kiwibrowser.browser",
+            "com.yandex.browser",
+            "com.UCMobile.intl"
         ),
         accentColor = Color(0xFF38BDF8)
     ),

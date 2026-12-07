@@ -21,7 +21,10 @@ data class FilterConfigSnapshot(
     val customKeywords: Set<String> = emptySet(),
     val enabledPlatforms: Set<String> = emptySet(),
     val strictLockArmed: Boolean = false,
-    val permanentLockArmed: Boolean = false
+    val permanentLockArmed: Boolean = false,
+    val aiSocialShieldEnabled: Boolean = true,
+    val strictSocialAiMode: Boolean = true,
+    val onDeviceVisualSamplingEnabled: Boolean = true
 )
 
 /**
@@ -50,7 +53,10 @@ object ContentFilterEngine {
         customRules: List<CustomRuleEntity>,
         enabledPlatforms: Set<String>,
         strictLockArmed: Boolean,
-        permanentLockArmed: Boolean
+        permanentLockArmed: Boolean,
+        aiSocialShieldEnabled: Boolean = true,
+        strictSocialAiMode: Boolean = true,
+        onDeviceVisualSamplingEnabled: Boolean = true
     ) {
         val domains = customRules
             .filter { it.type == RuleTypes.DOMAIN }
@@ -73,7 +79,10 @@ object ContentFilterEngine {
                 customKeywords = keywords,
                 enabledPlatforms = enabledPlatforms,
                 strictLockArmed = strictLockArmed || permanentLockArmed,
-                permanentLockArmed = permanentLockArmed
+                permanentLockArmed = permanentLockArmed,
+                aiSocialShieldEnabled = aiSocialShieldEnabled || permanentLockArmed,
+                strictSocialAiMode = strictSocialAiMode,
+                onDeviceVisualSamplingEnabled = onDeviceVisualSamplingEnabled
             )
         )
     }
@@ -89,6 +98,126 @@ object ContentFilterEngine {
     fun isStrictLockArmed(): Boolean = configRef.get().strictLockArmed
 
     fun isPermanentLockArmed(): Boolean = configRef.get().permanentLockArmed
+
+    fun isAiSocialShieldEnabled(): Boolean = configRef.get().aiSocialShieldEnabled
+
+    fun isStrictSocialAiMode(): Boolean = configRef.get().strictSocialAiMode
+
+    fun isOnDeviceVisualSamplingEnabled(): Boolean = configRef.get().onDeviceVisualSamplingEnabled
+
+    /**
+     * Synchronously primes strict/permanent lock flags from SharedPreferences on process boot
+     * before async DataStore loading finishes, eliminating the cold-start uninstall race.
+     */
+    fun bootstrapLockStateSync(strictArmed: Boolean, permanentArmed: Boolean) {
+        if (!strictArmed && !permanentArmed) return
+        val current = configRef.get()
+        configRef.set(
+            current.copy(
+                strictLockArmed = current.strictLockArmed || strictArmed || permanentArmed,
+                permanentLockArmed = current.permanentLockArmed || permanentArmed
+            )
+        )
+    }
+
+    /**
+     * Identifies ANY package that can display an app uninstall, force-stop, Device Admin
+     * deactivation, or Accessibility-disable UI — including Stock/OEM Settings, Package Installers,
+     * Play Store, OEM Security Centers, AND Home Screen Launchers (long-press uninstall popups).
+     */
+    fun isAntiUninstallSurfacePackage(pkg: String): Boolean {
+        val lower = pkg.lowercase(Locale.US)
+        if (lower.isEmpty()) return false
+        return lower in TAMPER_PACKAGE_EXACT ||
+            lower.contains("packageinstaller") ||
+            lower.contains("launcher") ||
+            lower.contains(".home") ||
+            lower.endsWith("home") ||
+            lower.contains("settings") ||
+            lower.contains("securitycenter") ||
+            lower.contains("appdetail") ||
+            lower.contains("appmanager") ||
+            lower.contains("permission") ||
+            lower.contains("appfilter") ||
+            lower.contains("safecenter") ||
+            lower.contains("systemmanager")
+    }
+
+    /**
+     * Pure deterministic detector for whether visible screen text represents an attempt to
+     * uninstall, force-stop, deactivate Device Admin, or disable Accessibility for Aegis Shield.
+     */
+    fun isAegisUninstallOrTamperText(
+        combinedTextLower: String,
+        packageName: String,
+        isDeviceAdminActive: Boolean
+    ): Boolean {
+        if (combinedTextLower.isBlank()) return false
+        val mentionsAegis = combinedTextLower.contains("aegis shield") ||
+            combinedTextLower.contains("aegisshield") ||
+            combinedTextLower.contains("aegis")
+        if (!mentionsAegis) return false
+
+        // Never block the user while they are activating Device Admin for the first time
+        val isActivatingAdmin = !isDeviceAdminActive && (
+            combinedTextLower.contains("activate this device admin") ||
+                combinedTextLower.contains("activate device admin") ||
+                combinedTextLower.contains("activate this device administrator")
+            )
+        if (isActivatingAdmin) return false
+
+        val pkgLower = packageName.lowercase(Locale.US)
+        if (pkgLower.contains("packageinstaller")) return true
+
+        val dangerMatch = combinedTextLower.contains("uninstall") ||
+            combinedTextLower.contains("remove app") ||
+            combinedTextLower.contains("delete app") ||
+            combinedTextLower.contains("do you want to uninstall") ||
+            combinedTextLower.contains("uninstall this app") ||
+            combinedTextLower.contains("force stop") ||
+            combinedTextLower.contains("deactivate") ||
+            combinedTextLower.contains("disable") ||
+            combinedTextLower.contains("disconnect") ||
+            combinedTextLower.contains("forget vpn") ||
+            combinedTextLower.contains("clear data") ||
+            combinedTextLower.contains("clear storage") ||
+            combinedTextLower.contains("turn off") ||
+            combinedTextLower.contains("stop service") ||
+            combinedTextLower.contains("use aegis shield") ||
+            combinedTextLower.contains("aegis shield shortcut") ||
+            (isDeviceAdminActive && combinedTextLower.contains("device admin")) ||
+            combinedTextLower.contains("private dns")
+
+        return dangerMatch
+    }
+
+    private val TAMPER_PACKAGE_EXACT = setOf(
+        "com.android.settings",
+        "com.google.android.packageinstaller",
+        "com.android.packageinstaller",
+        "com.miui.packageinstaller",
+        "com.samsung.android.packageinstaller",
+        "com.oplus.appdetail",
+        "com.coloros.appdetail",
+        "com.vivo.appfilter",
+        "com.android.vending",
+        "com.miui.securitycenter",
+        "com.samsung.android.lool",
+        "com.coloros.safecenter",
+        "com.oplus.safecenter",
+        "com.huawei.systemmanager",
+        "com.vivo.permissionmanager",
+        "com.miui.home",
+        "com.sec.android.app.launcher",
+        "com.google.android.apps.nexuslauncher",
+        "com.android.launcher3",
+        "com.oppo.launcher",
+        "com.oneplus.launcher",
+        "com.bbk.launcher2",
+        "com.huawei.android.launcher",
+        "com.transsion.hilauncher",
+        "com.transsion.xoslauncher"
+    )
 
     /**
      * Immediately disarms permanent/strict tamper flags in memory after user passes
@@ -398,15 +527,23 @@ object ContentFilterEngine {
         isSelected: Boolean
     ): String? {
         return when (packageName) {
-            "com.instagram.android" -> {
+            "com.instagram.android", "com.instagram.lite" -> {
                 // Note: Instagram Stories use "reel_viewer" (keep Stories working);
-                // Instagram Reels strictly use "clips_viewer" / "clips_tab" / "clips_ufi".
+                // Instagram Reels & Profile Reels strictly use "clips_*" / "reels" tabs.
                 when {
                     viewIdLower.contains("clips_viewer") ||
                         viewIdLower.contains("clips_video_container") ||
                         viewIdLower.contains("clips_ufi") ||
                         viewIdLower.contains("clips_author_info") ||
-                        (isSelected && (viewIdLower.contains("clips_tab") || contentDescLower == "reels")) ->
+                        viewIdLower.contains("clips_profile") ||
+                        viewIdLower.contains("profile_clips") ||
+                        viewIdLower.contains("clips_grid") ||
+                        viewIdLower.contains("serp_reels") ||
+                        (isSelected && (
+                            viewIdLower.contains("clips_tab") ||
+                                contentDescLower == "reels" ||
+                                textLower == "reels"
+                            )) ->
                         "Instagram Reels"
 
                     viewIdLower.contains("explore_grid") ||
@@ -599,13 +736,19 @@ object ContentFilterEngine {
     }
 
     private fun containsKeywordBoundary(text: String, keyword: String): Boolean {
+        if (keyword.isEmpty()) return false
         if (keyword.contains(" ")) return text.contains(keyword)
-        val idx = text.indexOf(keyword)
-        if (idx < 0) return false
-        val beforeOk = idx == 0 || !text[idx - 1].isLetterOrDigit()
-        val afterIdx = idx + keyword.length
-        val afterOk = afterIdx >= text.length || !text[afterIdx].isLetterOrDigit()
-        return beforeOk && afterOk
+        var searchFrom = 0
+        while (searchFrom <= text.length - keyword.length) {
+            val idx = text.indexOf(keyword, startIndex = searchFrom)
+            if (idx < 0) return false
+            val beforeOk = idx == 0 || !text[idx - 1].isLetterOrDigit()
+            val afterIdx = idx + keyword.length
+            val afterOk = afterIdx >= text.length || !text[afterIdx].isLetterOrDigit()
+            if (beforeOk && afterOk) return true
+            searchFrom = idx + 1
+        }
+        return false
     }
 
     private val SAFE_ALLOWLIST_DOMAINS = setOf(
@@ -682,7 +825,11 @@ object ContentFilterEngine {
         "pornpen.ai", "pornx.ai", "pornworks.ai", "seduced.ai", "nudify.online",
         "nudify.vip", "undress.app", "undress.love", "undress.vip", "deepnude.cc",
         "clothoff.io", "clothoff.net", "createporn.com", "promptchan.ai",
-        "icegirls.ai", "girlfriendgpt.ai", "nsfwcharacter.ai", "pephop.ai"
+        "icegirls.ai", "girlfriendgpt.ai", "nsfwcharacter.ai", "pephop.ai",
+        // Adult ad networks & explicit redirect hubs
+        "exoclick.com", "trafficjunky.com", "trafficjunky.net", "juicyads.com",
+        "ero-advertising.com", "adxpansion.com", "plugrush.com", "traffichaus.com",
+        "chaturbate.eu", "stripchat.global", "onlyfans.xxx"
     )
 
     private val DOMAIN_EXPLICIT_TOKENS = setOf(

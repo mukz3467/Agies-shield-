@@ -1,9 +1,14 @@
 package com.example.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Path
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.data.local.ShieldLayers
@@ -11,15 +16,24 @@ import com.example.data.model.ProtectedPlatform
 import com.example.data.repository.AegisRepository
 import com.example.engine.ContentFilterEngine
 import com.example.engine.FilterMatchResult
+import com.example.engine.ai.OnDeviceVisionAnalyzer
+import com.example.engine.social.ExtractedFeedCard
+import com.example.engine.social.FeedProtectionAction
+import com.example.engine.social.FeedProtectionDecision
+import com.example.engine.social.FeedShieldOverlayController
+import com.example.engine.social.RecommendationFeedProtector
 import com.example.ui.BlockedInterventionActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Layer 2 + Anti-Tamper + Anti-Bypass Fortress:
@@ -35,15 +49,26 @@ import kotlinx.coroutines.launch
 class AegisAccessibilityService : AccessibilityService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val visionExecutor = Executors.newSingleThreadExecutor()
     private val repository: AegisRepository by lazy {
         AegisRepository.getInstance(applicationContext)
     }
+    private val visionAnalyzer: OnDeviceVisionAnalyzer by lazy { OnDeviceVisionAnalyzer() }
+    private val feedOverlayController: FeedShieldOverlayController by lazy {
+        // Must pass AccessibilityService context (NOT applicationContext) for TYPE_ACCESSIBILITY_OVERLAY
+        FeedShieldOverlayController(this)
+    }
+    private val visualScanInFlight = AtomicBoolean(false)
 
     @Volatile
     private var connectedAtTimestamp = 0L
 
     @Volatile
     private var lastInterceptTimestamp = 0L
+
+    @Volatile
+    private var lastTamperInterceptTimestamp = 0L
 
     @Volatile
     private var lastShortVideoBackTimestamp = 0L
@@ -54,21 +79,79 @@ class AegisAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastVpnAutoHealTimestamp = 0L
 
+    @Volatile
+    private var lastAiVisualScanTimestamp = 0L
+
+    @Volatile
+    private var lastAiActionTimestamp = 0L
+
+    @Volatile
+    private var lastLoggedAiSignature = ""
+
+    @Volatile
+    private var lastLoggedAiSignatureTimestamp = 0L
+
+    @Volatile
+    private var currentActivePackage = ""
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         connectedAtTimestamp = System.currentTimeMillis()
         _isConnected.value = true
+        // Ensure repository & synchronous lock flags are initialized immediately on service bind
+        repository.hashCode()
         autoHealVpnIfNeeded()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
-        if (pkg == packageName) return
+        if (pkg == packageName) {
+            // Our own TYPE_ACCESSIBILITY_OVERLAY emits events under our packageName when focused/tapped.
+            // Only hide overlays when the user actually navigates into one of our Activities.
+            val className = event.className?.toString().orEmpty()
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                className.contains("Activity", ignoreCase = true)
+            ) {
+                currentActivePackage = pkg
+                feedOverlayController.hideAll()
+            }
+            return
+        }
+        if (pkg != currentActivePackage) {
+            currentActivePackage = pkg
+            if (ProtectedPlatform.fromPackageName(pkg) == null) {
+                feedOverlayController.hideAll()
+            }
+        }
 
         autoHealVpnIfNeeded()
 
         val now = System.currentTimeMillis()
+
+        // HIGHEST PRIORITY (runs BEFORE general cooldown): Ironclad Anti-Uninstall & Tamper Guard
+        // Guards Settings, Package Installers, Play Store, OEM Security Centers, AND Home Screen Launchers.
+        val isAntiUninstallArmed = ContentFilterEngine.isStrictLockArmed() ||
+            SystemGuardChecker.isDeviceAdminActive(applicationContext)
+        if (isAntiUninstallArmed &&
+            ContentFilterEngine.isAntiUninstallSurfacePackage(pkg) &&
+            now - lastTamperInterceptTimestamp >= TAMPER_INTERCEPT_COOLDOWN_MS
+        ) {
+            if (isTamperingWithAegis(pkg, event)) {
+                lastTamperInterceptTimestamp = now
+                lastInterceptTimestamp = now
+                feedOverlayController.hideAll()
+                triggerBlockIntervention(
+                    platformKey = "system_settings",
+                    platformName = "Uninstall & Settings Guard",
+                    layer = ShieldLayers.TAMPER_GUARD,
+                    matchedRule = "Anti-Uninstall Lock blocks uninstall, deactivation, force stop, or tamper",
+                    sourceNode = null
+                )
+                return
+            }
+        }
+
         val cooldown = if (ContentFilterEngine.isNightStrictWindowNow()) {
             NIGHT_INTERCEPT_COOLDOWN_MS
         } else {
@@ -113,21 +196,6 @@ class AegisAccessibilityService : AccessibilityService() {
                 sourceNode = null
             )
             return
-        }
-
-        // 2. Ironclad Anti-Uninstall & Settings Tamper Guard
-        if (ContentFilterEngine.isStrictLockArmed() && pkg in TAMPER_WATCH_PACKAGES) {
-            if (isTamperingWithAegis(pkg)) {
-                lastInterceptTimestamp = now
-                triggerBlockIntervention(
-                    platformKey = "system_settings",
-                    platformName = "Uninstall & Settings Guard",
-                    layer = ShieldLayers.TAMPER_GUARD,
-                    matchedRule = "Permanent Lock blocks uninstall, USB debug, guest mode or clock cheat",
-                    sourceNode = null
-                )
-                return
-            }
         }
 
         // 2b. App Store & APK Package Installer Porn / Adult / Bypass-App Install Blocker
@@ -252,6 +320,7 @@ class AegisAccessibilityService : AccessibilityService() {
         val matchPair = scanActivePlatformWindow(root, pkg)
         if (matchPair != null) {
             lastInterceptTimestamp = now
+            feedOverlayController.hideAll()
             val (matchedNode, match) = matchPair
             triggerBlockIntervention(
                 platformKey = platform.key,
@@ -259,6 +328,260 @@ class AegisAccessibilityService : AccessibilityService() {
                 layer = ShieldLayers.APP_SEARCH_GUARD,
                 matchedRule = "${match.category}: ${match.matchedRule}",
                 sourceNode = matchedNode
+            )
+            return
+        }
+
+        // 8. Multi-Layer AI Social Media Content & Recommendation Feed Shield
+        if (ContentFilterEngine.isAiSocialShieldEnabled()) {
+            runAiRecommendationFeedProtection(
+                pkg = pkg,
+                platform = platform,
+                root = root,
+                now = now
+            )
+        }
+    }
+
+    /**
+     * Runs the separate [RecommendationFeedProtector] module on visible social media feeds,
+     * recommendations, thumbnails, captions, hashtags, and (throttled on API 30+) on-device
+     * ML Kit OCR + Image Labeling + skin-cluster frame samples.
+     */
+    private fun runAiRecommendationFeedProtection(
+        pkg: String,
+        platform: ProtectedPlatform,
+        root: AccessibilityNodeInfo,
+        now: Long
+    ) {
+        // Skip redundant feed evaluation/screenshotting while our suspicious privacy veil is up
+        if (feedOverlayController.isSuspiciousOverlayVisible()) return
+
+        val strictMode = ContentFilterEngine.isStrictSocialAiMode()
+        val feedCard = RecommendationFeedProtector.extractFeedCardFromTree(
+            packageName = pkg,
+            platformKey = platform.key,
+            root = root
+        )
+
+        // Instant Layer A: Captions, hashtags, recommendation markers, URLs & repeat-exposure memory
+        val instantDecision = RecommendationFeedProtector.evaluateFeedCard(
+            card = feedCard,
+            visualSignals = null,
+            strictMode = strictMode,
+            nowMs = now
+        )
+        if (instantDecision.action != FeedProtectionAction.ALLOW) {
+            applyFeedProtectionDecision(platform, feedCard, instantDecision, now)
+            return
+        }
+
+        // Throttled Layer B: On-Device ML Kit OCR + Image Labeling + visual frame sampling (API 30+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            ContentFilterEngine.isOnDeviceVisualSamplingEnabled()
+        ) {
+            val scanIntervalMs = if (strictMode) {
+                AI_VISUAL_SCAN_INTERVAL_STRICT_MS
+            } else {
+                AI_VISUAL_SCAN_INTERVAL_NORMAL_MS
+            }
+            if (now - lastAiVisualScanTimestamp >= scanIntervalMs &&
+                visualScanInFlight.compareAndSet(false, true)
+            ) {
+                lastAiVisualScanTimestamp = now
+                serviceScope.launch {
+                    try {
+                        suspend fun sampleOnce(): Boolean {
+                            if (currentActivePackage != pkg || feedOverlayController.isSuspiciousOverlayVisible()) {
+                                return true
+                            }
+                            val visualSignals = visionAnalyzer.sampleAndAnalyzeScreen(
+                                service = this@AegisAccessibilityService,
+                                executor = visionExecutor
+                            ) ?: return false
+
+                            if (currentActivePackage != pkg || feedOverlayController.isSuspiciousOverlayVisible()) {
+                                return true
+                            }
+
+                            val visualDecision = RecommendationFeedProtector.evaluateFeedCard(
+                                card = feedCard,
+                                visualSignals = visualSignals,
+                                strictMode = ContentFilterEngine.isStrictSocialAiMode()
+                            )
+                            if (visualDecision.action != FeedProtectionAction.ALLOW) {
+                                applyFeedProtectionDecision(
+                                    platform = platform,
+                                    card = feedCard,
+                                    decision = visualDecision,
+                                    now = System.currentTimeMillis()
+                                )
+                                return true
+                            }
+                            return false
+                        }
+
+                        // Sample 1: Immediate frame check
+                        val actedOnFirstFrame = sampleOnce()
+
+                        // Sample 2: Follow-up check after 950ms on Instagram/TikTok/video surfaces
+                        // so videos that were still buffering on frame 1 cannot slip past Vision AI
+                        if (!actedOnFirstFrame &&
+                            ContentFilterEngine.isStrictSocialAiMode() &&
+                            (platform.key == "instagram" || platform.key == "tiktok" || feedCard.hasVideoPlayer)
+                        ) {
+                            delay(950L)
+                            sampleOnce()
+                        }
+                    } finally {
+                        visualScanInFlight.set(false)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyFeedProtectionDecision(
+        platform: ProtectedPlatform,
+        card: ExtractedFeedCard,
+        decision: FeedProtectionDecision,
+        now: Long
+    ) {
+        if (now - lastAiActionTimestamp < AI_ACTION_COOLDOWN_MS) return
+        lastAiActionTimestamp = now
+
+        val signature = decision.classification.contentSignature
+        val reason = decision.classification.reason
+
+        when (decision.action) {
+            FeedProtectionAction.BLOCK_AND_SKIP -> {
+                feedOverlayController.hideAll()
+                feedOverlayController.showBriefBlockedBanner(
+                    platformName = platform.displayName,
+                    reason = reason
+                )
+                skipOrExitDetectedCard(card)
+                recordDeduplicatedAiEvent(
+                    signature = signature,
+                    platformKey = platform.key,
+                    platformName = platform.displayName,
+                    layer = ShieldLayers.AI_FEED_BLOCKED,
+                    matchedRule = reason,
+                    now = now
+                )
+            }
+
+            FeedProtectionAction.HIDE_OR_BLUR_OVERLAY -> {
+                feedOverlayController.showSuspiciousOverlay(
+                    platformName = platform.displayName,
+                    categoryLabel = decision.classification.primaryCategory.displayName,
+                    reason = reason,
+                    signature = signature,
+                    onSkipCard = {
+                        RecommendationFeedProtector.rememberBlockedSignature(
+                            signature = signature,
+                            reasonLabel = decision.classification.primaryCategory.displayName
+                        )
+                        skipOrExitDetectedCard(card)
+                        recordDeduplicatedAiEvent(
+                            signature = "skip_$signature",
+                            platformKey = platform.key,
+                            platformName = platform.displayName,
+                            layer = ShieldLayers.AI_FEED_BLOCKED,
+                            matchedRule = "Skipped suspicious card: $reason",
+                            now = System.currentTimeMillis()
+                        )
+                    },
+                    onDismiss = {
+                        RecommendationFeedProtector.markSuspiciousDismissed(signature)
+                    }
+                )
+                recordDeduplicatedAiEvent(
+                    signature = signature,
+                    platformKey = platform.key,
+                    platformName = platform.displayName,
+                    layer = ShieldLayers.AI_FEED_SUSPICIOUS,
+                    matchedRule = reason,
+                    now = now
+                )
+            }
+
+            FeedProtectionAction.ALLOW -> Unit
+        }
+    }
+
+    /**
+     * Prevents autoplay and skips past detected inappropriate recommendation cards/videos:
+     * - On vertical video feeds (TikTok, Reels, Shorts, Spotlight, video cards), dispatches an
+     *   upward swipe gesture to immediately skip the detected video.
+     * - On detail views, previews, or browsers, performs Back to avoid opening/playing the item.
+     */
+    private fun skipOrExitDetectedCard(card: ExtractedFeedCard) {
+        mainHandler.post {
+            // On Instagram profiles/posts/search grids, BACK exits the influencer's video cleanly
+            // instead of scrolling to another video from the same account.
+            if (card.platformKey == "instagram") {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                return@post
+            }
+
+            val isVerticalVideoFeed = card.hasVideoPlayer ||
+                card.surfaceType == "for_you_video" ||
+                card.surfaceType == "reels" ||
+                card.surfaceType == "shorts" ||
+                card.surfaceType == "stories_spotlight" ||
+                card.surfaceType == "video_recommendations"
+
+            if (isVerticalVideoFeed) {
+                val swiped = performSwipeUpSkipGesture()
+                if (!swiped) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+            } else {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+        }
+    }
+
+    private fun performSwipeUpSkipGesture(): Boolean {
+        return runCatching {
+            val metrics = resources.displayMetrics
+            val x = metrics.widthPixels * 0.5f
+            val startY = metrics.heightPixels * 0.78f
+            val endY = metrics.heightPixels * 0.18f
+            if (x <= 0f || startY <= endY) return false
+            val path = Path().apply {
+                moveTo(x, startY)
+                lineTo(x, endY)
+            }
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 180L))
+                .build()
+            dispatchGesture(gesture, null, null)
+        }.getOrDefault(false)
+    }
+
+    private fun recordDeduplicatedAiEvent(
+        signature: String,
+        platformKey: String,
+        platformName: String,
+        layer: String,
+        matchedRule: String,
+        now: Long
+    ) {
+        if (signature == lastLoggedAiSignature &&
+            now - lastLoggedAiSignatureTimestamp < AI_LOG_DEDUPE_MS
+        ) {
+            return
+        }
+        lastLoggedAiSignature = signature
+        lastLoggedAiSignatureTimestamp = now
+        serviceScope.launch {
+            repository.recordBlockedEvent(
+                platformKey = platformKey,
+                platformName = platformName,
+                layer = layer,
+                matchedRule = matchedRule
             )
         }
     }
@@ -546,97 +869,120 @@ class AegisAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun isTamperingWithAegis(pkg: String): Boolean {
+    private fun isTamperingWithAegis(pkg: String, event: AccessibilityEvent): Boolean {
         val now = System.currentTimeMillis()
         val isAdminAlreadyActive = SystemGuardChecker.isDeviceAdminActive(applicationContext)
 
-        // Allow Settings briefly during initial 3-layer arming (Step 2 -> Step 3) and when user
-        // opens Battery Optimization or Always-On VPN settings from the in-app Boost dialog.
+        // Collect text from event + rootInActiveWindow + all interactive overlay windows
+        // (crucial for catching launcher uninstall popups & system uninstall confirmation dialogs)
+        val combinedBuilder = StringBuilder(256)
+        event.text.forEach { cs ->
+            if (!cs.isNullOrBlank()) combinedBuilder.append(cs).append(' ')
+        }
+        event.contentDescription?.let { cs ->
+            if (cs.isNotBlank()) combinedBuilder.append(cs).append(' ')
+        }
+
+        val roots = LinkedHashSet<AccessibilityNodeInfo>()
+        rootInActiveWindow?.let { roots.add(it) }
+        runCatching {
+            windows?.forEach { win ->
+                win?.root?.let { roots.add(it) }
+            }
+        }
+
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        roots.forEach { queue.add(it) }
+        var visited = 0
+        var seesPermanentOsBypass = false
+
+        while (queue.isNotEmpty() && visited < MAX_TAMPER_NODES_PER_SCAN) {
+            val node = queue.removeFirst()
+            visited++
+            val rawText = node.text?.toString().orEmpty()
+            val rawDesc = node.contentDescription?.toString().orEmpty()
+            if (rawText.isNotEmpty()) combinedBuilder.append(rawText).append(' ')
+            if (rawDesc.isNotEmpty() && rawDesc != rawText) combinedBuilder.append(rawDesc).append(' ')
+
+            if (!seesPermanentOsBypass &&
+                ContentFilterEngine.isPermanentLockArmed() &&
+                pkg == "com.android.settings"
+            ) {
+                val lower = "$rawText $rawDesc".lowercase()
+                if (lower.contains("private dns provider hostname") ||
+                    lower.contains("usb debugging") ||
+                    lower.contains("wireless debugging") ||
+                    lower.contains("oem unlocking") ||
+                    lower.contains("switch to guest") ||
+                    lower.contains("add guest") ||
+                    lower.contains("add user") ||
+                    lower.contains("multiple users") ||
+                    lower.contains("dual apps") ||
+                    lower.contains("app twin") ||
+                    lower.contains("parallel apps") ||
+                    lower.contains("set time automatically") ||
+                    lower.contains("use network-provided time") ||
+                    lower.contains("factory data reset") ||
+                    lower.contains("erase all data")
+                ) {
+                    seesPermanentOsBypass = true
+                }
+            }
+
+            val childCount = node.childCount.coerceAtMost(24)
+            for (i in 0 until childCount) {
+                runCatching { node.getChild(i) }.getOrNull()?.let { queue.add(it) }
+            }
+        }
+
+        val combinedLower = combinedBuilder.toString().lowercase()
+        val pkgLower = pkg.lowercase()
+
+        // 1. NEVER block while user is activating Device Admin for the first time
+        if (!isAdminAlreadyActive && (
+                combinedLower.contains("activate this device admin") ||
+                    combinedLower.contains("activate device admin") ||
+                    combinedLower.contains("activate this device administrator")
+                )
+        ) {
+            return false
+        }
+
+        // 2. Hard uninstall / deactivate / force-stop / clear-data for Aegis Shield is NEVER allowed
+        //    even during Settings grace windows (prevents quick-uninstall bypass right after setup).
+        val mentionsAegis = combinedLower.contains("aegis shield") ||
+            combinedLower.contains("aegisshield") ||
+            combinedLower.contains("aegis")
+        val hardUninstallAttempt = mentionsAegis && (
+            pkgLower.contains("packageinstaller") ||
+                combinedLower.contains("uninstall") ||
+                combinedLower.contains("do you want to uninstall") ||
+                combinedLower.contains("remove app") ||
+                combinedLower.contains("delete app") ||
+                combinedLower.contains("force stop") ||
+                combinedLower.contains("deactivate") ||
+                combinedLower.contains("clear data") ||
+                combinedLower.contains("clear storage")
+            )
+        if (hardUninstallAttempt) {
+            return true
+        }
+
+        // 3. Allow brief Settings grace for initial Accessibility toggle exit or Battery/VPN boost
         if (pkg == "com.android.settings") {
             if (now < settingsBoostGraceUntilMs) return false
-            val graceWindowMs = if (isAdminAlreadyActive) {
-                POST_CONNECT_SETTINGS_GRACE_MS
-            } else {
-                INITIAL_SETUP_SETTINGS_GRACE_MS
-            }
-            if (now - connectedAtTimestamp < graceWindowMs) {
+            if (now - connectedAtTimestamp < POST_CONNECT_SETTINGS_GRACE_MS) {
                 return false
             }
         }
 
-        val root = rootInActiveWindow ?: return false
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        var visited = 0
-        var seesAegis = false
-        var seesDangerAction = false
-        var seesDeviceAdminActivationPrompt = false
+        if (seesPermanentOsBypass) return true
 
-        while (queue.isNotEmpty() && visited < 75) {
-            val node = queue.removeFirst()
-            visited++
-            val text = "${node.text ?: ""} ${node.contentDescription ?: ""}".lowercase()
-            if (text.contains("aegis shield") ||
-                text.contains("aegis") ||
-                text.contains("aegisshield")
-            ) {
-                seesAegis = true
-            }
-            if (text.contains("activate this device admin") ||
-                text.contains("activate device admin")
-            ) {
-                seesDeviceAdminActivationPrompt = true
-            }
-            if (text.contains("uninstall") ||
-                text.contains("delete") ||
-                text.contains("remove") ||
-                text.contains("force stop") ||
-                text.contains("deactivate") ||
-                text.contains("disable") ||
-                text.contains("disconnect") ||
-                text.contains("forget vpn") ||
-                text.contains("clear data") ||
-                text.contains("clear storage") ||
-                text.contains("turn off") ||
-                text.contains("stop service") ||
-                text.contains("use aegis shield") ||
-                (isAdminAlreadyActive && text.contains("device admin")) ||
-                text.contains("private dns")
-            ) {
-                seesDangerAction = true
-            }
-            // Guard high-risk Android OS bypass screens when Permanent Lock is armed:
-            // Private DNS, USB Debugging / Developer Options (PC ADB uninstall), Guest/Multiple Users,
-            // Dual Apps / App Cloner, Manual Date & Time (Night Guard cheat), and Factory Reset.
-            if (ContentFilterEngine.isPermanentLockArmed() && pkg == "com.android.settings") {
-                if (text.contains("private dns provider hostname") ||
-                    text.contains("usb debugging") ||
-                    text.contains("wireless debugging") ||
-                    text.contains("oem unlocking") ||
-                    text.contains("switch to guest") ||
-                    text.contains("add guest") ||
-                    text.contains("add user") ||
-                    text.contains("multiple users") ||
-                    text.contains("dual apps") ||
-                    text.contains("app twin") ||
-                    text.contains("parallel apps") ||
-                    text.contains("set time automatically") ||
-                    text.contains("use network-provided time") ||
-                    text.contains("factory data reset") ||
-                    text.contains("erase all data")
-                ) {
-                    return true
-                }
-            }
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
-            }
-        }
-        // Never block the user while they are activating Device Admin for the first time
-        if (!isAdminAlreadyActive && seesDeviceAdminActivationPrompt) {
-            return false
-        }
-        return seesAegis && (seesDangerAction || pkg.contains("packageinstaller"))
+        return ContentFilterEngine.isAegisUninstallOrTamperText(
+            combinedTextLower = combinedLower,
+            packageName = pkg,
+            isDeviceAdminActive = isAdminAlreadyActive
+        )
     }
 
     private fun triggerBlockIntervention(
@@ -687,6 +1033,9 @@ class AegisAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         _isConnected.value = false
+        feedOverlayController.hideAll()
+        visionAnalyzer.close()
+        runCatching { visionExecutor.shutdownNow() }
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -694,12 +1043,16 @@ class AegisAccessibilityService : AccessibilityService() {
     companion object {
         private const val INTERCEPT_COOLDOWN_MS = 1400L
         private const val NIGHT_INTERCEPT_COOLDOWN_MS = 900L
+        private const val TAMPER_INTERCEPT_COOLDOWN_MS = 280L
         private const val POST_CONNECT_SETTINGS_GRACE_MS = 4000L
-        private const val INITIAL_SETUP_SETTINGS_GRACE_MS = 30_000L
         private const val SHORT_VIDEO_BACK_COOLDOWN_MS = 650L
         private const val NIGHT_SHORT_VIDEO_BACK_COOLDOWN_MS = 500L
         private const val SHORT_VIDEO_LOG_DEDUPE_MS = 4000L
         private const val VPN_AUTO_HEAL_COOLDOWN_MS = 6000L
+        private const val AI_VISUAL_SCAN_INTERVAL_STRICT_MS = 1100L
+        private const val AI_VISUAL_SCAN_INTERVAL_NORMAL_MS = 2200L
+        private const val AI_ACTION_COOLDOWN_MS = 950L
+        private const val AI_LOG_DEDUPE_MS = 5000L
 
         @Volatile
         private var settingsBoostGraceUntilMs: Long = 0L
@@ -708,6 +1061,7 @@ class AegisAccessibilityService : AccessibilityService() {
             settingsBoostGraceUntilMs = System.currentTimeMillis() + durationMs
         }
         private const val MAX_NODES_PER_SCAN = 75
+        private const val MAX_TAMPER_NODES_PER_SCAN = 140
         private const val MAX_SCAN_DEPTH = 11
         private const val MAX_SHORT_VIDEO_NODES_PER_SCAN = 65
         private const val MAX_SHORT_VIDEO_SCAN_DEPTH = 10
@@ -715,6 +1069,7 @@ class AegisAccessibilityService : AccessibilityService() {
 
         private val SHORT_VIDEO_GUARD_PACKAGES = setOf(
             "com.instagram.android",
+            "com.instagram.lite",
             "com.google.android.youtube",
             "com.facebook.katana",
             "com.facebook.lite",
@@ -750,7 +1105,11 @@ class AegisAccessibilityService : AccessibilityService() {
             "com.opera.browser",
             "com.microsoft.emmx",
             "com.sec.android.app.sbrowser",
-            "com.duckduckgo.mobile.android"
+            "com.duckduckgo.mobile.android",
+            "com.vivaldi.browser",
+            "com.kiwibrowser.browser",
+            "com.yandex.browser",
+            "com.UCMobile.intl"
         )
 
         private val KNOWN_BYPASS_VPN_PACKAGES = setOf(
@@ -800,23 +1159,6 @@ class AegisAccessibilityService : AccessibilityService() {
             "com.oplus.appdetail",
             "com.coloros.appdetail",
             "com.vivo.appfilter"
-        )
-
-        private val TAMPER_WATCH_PACKAGES = setOf(
-            "com.android.settings",
-            "com.google.android.packageinstaller",
-            "com.android.packageinstaller",
-            "com.miui.packageinstaller",
-            "com.samsung.android.packageinstaller",
-            "com.oplus.appdetail",
-            "com.coloros.appdetail",
-            PLAY_STORE_PACKAGE,
-            "com.miui.securitycenter",
-            "com.samsung.android.lool",
-            "com.coloros.safecenter",
-            "com.oplus.safecenter",
-            "com.huawei.systemmanager",
-            "com.vivo.permissionmanager"
         )
 
         private val _isConnected = MutableStateFlow(false)

@@ -18,6 +18,7 @@
         <package android:name="com.facebook.katana" />
         <package android:name="com.facebook.lite" />
         <package android:name="com.instagram.android" />
+        <package android:name="com.instagram.lite" />
         <package android:name="com.zhiliaoapp.musically" />
         <package android:name="com.ss.android.ugc.trill" />
         <package android:name="com.google.android.youtube" />
@@ -29,9 +30,15 @@
         <package android:name="com.opera.browser" />
         <package android:name="com.microsoft.emmx" />
         <package android:name="com.sec.android.app.sbrowser" />
+        <package android:name="com.duckduckgo.mobile.android" />
+        <package android:name="com.vivaldi.browser" />
+        <package android:name="com.kiwibrowser.browser" />
+        <package android:name="com.yandex.browser" />
+        <package android:name="com.UCMobile.intl" />
         <package android:name="com.reddit.frontpage" />
         <package android:name="com.twitter.android" />
         <package android:name="org.telegram.messenger" />
+        <package android:name="org.telegram.messenger.web" />
     </queries>
 
     <application
