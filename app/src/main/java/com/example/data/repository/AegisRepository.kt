@@ -12,6 +12,7 @@ import com.example.data.model.ProtectedPlatform
 import com.example.data.prefs.AegisPreferences
 import com.example.data.prefs.AegisSettings
 import com.example.engine.ContentFilterEngine
+import com.example.engine.protection.ProtectionStatusManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,10 +36,11 @@ class AegisRepository(
     val aiSuspiciousCountFlow: Flow<Int> = dao.observeAiSuspiciousCount()
 
     init {
-        // Synchronously prime strict/permanent lock flags on cold start before DataStore emits
+        // Synchronously prime strict/permanent/total flags on cold start before DataStore emits
         ContentFilterEngine.bootstrapLockStateSync(
             strictArmed = prefs.isAntiUninstallArmedSync(),
-            permanentArmed = prefs.isPermanentLockArmedSync()
+            permanentArmed = prefs.isPermanentLockArmedSync(),
+            totalProtectionArmed = prefs.isTotalProtectionArmedSync()
         )
         scope.launch {
             seedPlatformsIfNeeded()
@@ -58,6 +60,7 @@ class AegisRepository(
                     enabledPlatforms = enabledSet,
                     strictLockArmed = settings.isVaultLocked,
                     permanentLockArmed = settings.permanentLockEnabled,
+                    totalProtectionArmed = settings.totalProtectionEnabled,
                     aiSocialShieldEnabled = settings.aiSocialShieldEnabled,
                     strictSocialAiMode = settings.strictSocialAiMode,
                     onDeviceVisualSamplingEnabled = settings.onDeviceVisualSamplingEnabled
@@ -78,11 +81,38 @@ class AegisRepository(
         dao.insertPlatformRulesIfAbsent(defaults)
     }
 
-    /**
-     * One-tap Permanent Ironclad Lock:
-     * Locks ALL 11 platforms ON, forces all 4 core filter layers ON,
-     * and permanently seals the app against pause, downgrade, or reset.
-     */
+    suspend fun setSetupInitiated(initiated: Boolean) {
+        prefs.setSetupInitiated(initiated)
+    }
+
+    suspend fun activateTotalProtectionWithValidatedPlan(
+        plan: ProtectionStatusManager.ValidatedActivationPlan,
+        allPermissionsGranted: Boolean
+    ) {
+        dao.enableAllPlatforms()
+        prefs.applyTotalProtectionPlan(
+            plan = plan,
+            allPermissionsGranted = allPermissionsGranted
+        )
+    }
+
+    suspend fun startProtectionOffCooldown96h() {
+        prefs.startProtectionOffCooldown96h()
+    }
+
+    suspend fun reconcileProtectionOffCooldownCheckpoint() {
+        prefs.reconcileProtectionOffCooldownCheckpoint()
+    }
+
+    suspend fun cancelProtectionOffCooldown() {
+        prefs.cancelProtectionOffCooldown()
+    }
+
+    suspend fun deactivateTotalProtectionAfterCooldown() {
+        ContentFilterEngine.disarmForUninstall()
+        prefs.deactivateTotalProtectionAfterCooldown()
+    }
+
     suspend fun activatePermanentIroncladLock() {
         dao.enableAllPlatforms()
         prefs.activatePermanentIroncladLock()
@@ -213,6 +243,14 @@ class AegisRepository(
 
     suspend fun setOnDeviceVisualSamplingEnabled(enabled: Boolean) {
         prefs.setOnDeviceVisualSamplingEnabled(enabled)
+    }
+
+    fun close() {
+        val job = scope.coroutineContext[kotlinx.coroutines.Job] ?: return
+        kotlinx.coroutines.runBlocking {
+            job.cancel()
+            job.join()
+        }
     }
 
     private fun hashPin(pin: String): String {

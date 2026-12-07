@@ -94,10 +94,18 @@ class AegisAccessibilityService : AccessibilityService() {
     @Volatile
     private var currentActivePackage = ""
 
+    @Volatile
+    private var vpnHealWindowStartMs = 0L
+
+    @Volatile
+    private var vpnHealAttemptsInWindow = 0
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         connectedAtTimestamp = System.currentTimeMillis()
         _isConnected.value = true
+        vpnHealAttemptsInWindow = 0
+        OnDeviceVisionAnalyzer.resetRuntimeHealth()
         // Ensure repository & synchronous lock flags are initialized immediately on service bind
         repository.hashCode()
         autoHealVpnIfNeeded()
@@ -145,7 +153,7 @@ class AegisAccessibilityService : AccessibilityService() {
                     platformKey = "system_settings",
                     platformName = "Uninstall & Settings Guard",
                     layer = ShieldLayers.TAMPER_GUARD,
-                    matchedRule = "Anti-Uninstall Lock blocks uninstall, deactivation, force stop, or tamper",
+                    matchedRule = "Anti-Tamper Guard blocked uninstall, deactivation, or settings bypass",
                     sourceNode = null
                 )
                 return
@@ -677,7 +685,7 @@ class AegisAccessibilityService : AccessibilityService() {
                     platformKey = platformKey,
                     platformName = surfaceName,
                     layer = ShieldLayers.SHORT_VIDEO_GUARD,
-                    matchedRule = "Permanent 24/7 $surfaceName Blocked"
+                    matchedRule = "$surfaceName Feed Guard triggered"
                 )
             }
         }
@@ -811,14 +819,39 @@ class AegisAccessibilityService : AccessibilityService() {
     }
 
     private fun autoHealVpnIfNeeded() {
-        if (!ContentFilterEngine.isPermanentLockArmed()) return
-        if (AegisVpnService.isRunning.value) return
+        if (!ContentFilterEngine.isTotalProtectionArmed() &&
+            !ContentFilterEngine.isPermanentLockArmed()
+        ) return
+        if (AegisVpnService.isRunning.value) {
+            vpnHealAttemptsInWindow = 0
+            return
+        }
         val now = System.currentTimeMillis()
         if (now - lastVpnAutoHealTimestamp < VPN_AUTO_HEAL_COOLDOWN_MS) return
         lastVpnAutoHealTimestamp = now
-        if (VpnService.prepare(applicationContext) == null) {
-            runCatching { AegisVpnService.start(applicationContext) }
+
+        if (VpnService.prepare(applicationContext) != null) {
+            SystemGuardChecker.notifyProtectionNeedsAttention(
+                applicationContext,
+                "VPN permission was revoked. Open Aegis Shield to restore DNS Firewall."
+            )
+            return
         }
+
+        // Prevent infinite restart loops if OS repeatedly kills or blocks VPN service
+        if (now - vpnHealWindowStartMs > VPN_HEAL_WINDOW_MS) {
+            vpnHealWindowStartMs = now
+            vpnHealAttemptsInWindow = 0
+        }
+        if (vpnHealAttemptsInWindow >= MAX_VPN_HEAL_ATTEMPTS_PER_WINDOW) {
+            SystemGuardChecker.notifyProtectionNeedsAttention(
+                applicationContext,
+                "DNS Firewall stopped repeatedly. Tap to inspect or disable battery restrictions."
+            )
+            return
+        }
+        vpnHealAttemptsInWindow++
+        runCatching { AegisVpnService.start(applicationContext) }
     }
 
     private fun scanActivePlatformWindow(
@@ -1031,6 +1064,17 @@ class AegisAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() = Unit
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        _isConnected.value = false
+        if (ContentFilterEngine.isTotalProtectionArmed()) {
+            SystemGuardChecker.notifyProtectionNeedsAttention(
+                applicationContext,
+                "Accessibility Protection disconnected. Open Aegis Shield to re-enable."
+            )
+        }
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         _isConnected.value = false
         feedOverlayController.hideAll()
@@ -1048,7 +1092,9 @@ class AegisAccessibilityService : AccessibilityService() {
         private const val SHORT_VIDEO_BACK_COOLDOWN_MS = 650L
         private const val NIGHT_SHORT_VIDEO_BACK_COOLDOWN_MS = 500L
         private const val SHORT_VIDEO_LOG_DEDUPE_MS = 4000L
-        private const val VPN_AUTO_HEAL_COOLDOWN_MS = 6000L
+        private const val VPN_AUTO_HEAL_COOLDOWN_MS = 12_000L
+        private const val VPN_HEAL_WINDOW_MS = 180_000L
+        private const val MAX_VPN_HEAL_ATTEMPTS_PER_WINDOW = 3
         private const val AI_VISUAL_SCAN_INTERVAL_STRICT_MS = 1100L
         private const val AI_VISUAL_SCAN_INTERVAL_NORMAL_MS = 2200L
         private const val AI_ACTION_COOLDOWN_MS = 950L

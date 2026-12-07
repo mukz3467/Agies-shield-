@@ -655,7 +655,8 @@ class ExampleUnitTest {
 
     @Test
     fun instagramInfluencerCleanNameVideoAndGridDetectionInStrictMode() {
-        // 1. Clean influencer name / zero explicit text, but high revealing viewport + central skin -> UNSAFE
+        // 1a. Skin-tone heuristic ALONE (zero explicit text, zero suggestive labels) must NEVER classify as ADULT_OR_SEXUAL/UNSAFE;
+        // in strict mode it caps at SUGGESTIVE / SUSPICIOUS so benign skin exposure is not falsely hard-blocked.
         val revealingInfluencerVideo = VisualFrameFeatures(
             skinPixelRatio = 0.42f,
             centralSkinClusterRatio = 0.58f,
@@ -664,7 +665,7 @@ class ExampleUnitTest {
             mediaViewportSkinRatio = 0.52f,
             peakGridCellSkinRatio = 0.72f
         )
-        val highExposureVerdict = OnDeviceContentClassifier.classify(
+        val skinOnlyVerdict = OnDeviceContentClassifier.classify(
             AiClassificationInput(
                 platformKey = "instagram",
                 captionText = "@maya_vlogs new summer clip",
@@ -673,7 +674,22 @@ class ExampleUnitTest {
                 strictMode = true
             )
         )
-        assertEquals(ContentRiskLevel.UNSAFE, highExposureVerdict.riskLevel)
+        assertEquals(ContentRiskLevel.SUSPICIOUS, skinOnlyVerdict.riskLevel)
+        assertEquals(com.example.engine.ai.ContentCategory.SUGGESTIVE, skinOnlyVerdict.category)
+
+        // 1b. High skin exposure CORROBORATED with suggestive ML Kit visual label (e.g., lingerie/swimwear) -> ADULT_OR_SEXUAL / UNSAFE
+        val corroboratedVerdict = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "instagram",
+                captionText = "@maya_vlogs new summer clip",
+                imageLabels = listOf("swimwear" to 0.88f),
+                visualFeatures = revealingInfluencerVideo,
+                isSponsoredOrRecommended = false,
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.UNSAFE, corroboratedVerdict.riskLevel)
+        assertEquals(com.example.engine.ai.ContentCategory.ADULT_OR_SEXUAL, corroboratedVerdict.category)
 
         // 2. Instagram 3-column profile/search grid: overall frame skin is low, single cell is revealing -> SUSPICIOUS
         val profileGridOneRevealingThumb = VisualFrameFeatures(

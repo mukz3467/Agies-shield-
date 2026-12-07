@@ -33,7 +33,9 @@ data class ExtractedFeedCard(
     val hashtags: List<String>,
     val urls: List<String>,
     val isSponsoredOrRecommended: Boolean,
-    val hasVideoPlayer: Boolean
+    val hasVideoPlayer: Boolean,
+    val searchQuery: String = "",
+    val isLayoutInaccessible: Boolean = false
 )
 
 /**
@@ -53,12 +55,12 @@ data class FeedProtectionDecision(
  * Responsibilities:
  * - Extracts visible captions, hashtags, recommendation/sponsored badges, URLs, and video player cues
  *   from supported social apps and browsers via permitted Accessibility nodes.
- * - Combines visible metadata with on-device ML Kit OCR, image labels, and skin-cluster features
+ * - Combines visible metadata with on-device ML Kit OCR, image labels, and low-RAM frame features
  *   through [OnDeviceContentClassifier].
  * - Maintains a bounded LRU cache of blocked content signatures so repeated exposure to previously
  *   blocked recommendation cards is prevented immediately.
  * - Never claims to modify private third-party platform recommendation algorithms; filters only
- *   what is visibly rendered on-device.
+ *   what is visibly rendered on-device and reports inaccessible/hidden layouts honestly as UNKNOWN.
  */
 object RecommendationFeedProtector {
 
@@ -99,6 +101,7 @@ object RecommendationFeedProtector {
         nowMs: Long = System.currentTimeMillis()
     ): FeedProtectionDecision {
         val combinedTextLower = buildString {
+            if (card.searchQuery.isNotBlank()) append(card.searchQuery).append(' ')
             if (card.captionText.isNotBlank()) append(card.captionText).append(' ')
             if (card.hashtags.isNotEmpty()) append(card.hashtags.joinToString(" ")).append(' ')
             if (!visualSignals?.ocrText.isNullOrBlank()) append(visualSignals.ocrText)
@@ -115,6 +118,7 @@ object RecommendationFeedProtector {
         val cachedReason = synchronized(lock) { blockedSignatureCache[candidateSignature] }
         if (cachedReason != null && (combinedTextLower.length >= 6 || card.urls.isNotEmpty() || (visualSignals?.visualFeatures?.frameHash ?: 0L) != 0L)) {
             val repeatResult = AiClassificationResult(
+                category = com.example.engine.ai.ContentCategory.ADULT_OR_SEXUAL,
                 riskLevel = ContentRiskLevel.UNSAFE,
                 confidenceScore = 0.99f,
                 primaryCategory = ContentSignalCategory.EROTIC_SUGGESTIVE,
@@ -135,6 +139,7 @@ object RecommendationFeedProtector {
             AiClassificationInput(
                 platformKey = card.platformKey,
                 surfaceType = card.surfaceType,
+                searchQuery = card.searchQuery,
                 captionText = card.captionText,
                 hashtags = card.hashtags,
                 ocrText = visualSignals?.ocrText.orEmpty(),
@@ -142,6 +147,7 @@ object RecommendationFeedProtector {
                 visualFeatures = visualSignals?.visualFeatures,
                 urls = card.urls,
                 isSponsoredOrRecommended = card.isSponsoredOrRecommended,
+                isContentInaccessible = card.isLayoutInaccessible && visualSignals == null,
                 strictMode = strictMode
             )
         )
@@ -228,6 +234,7 @@ object RecommendationFeedProtector {
         val textSnippets = mutableListOf<String>()
         val hashtags = LinkedHashSet<String>()
         val urls = LinkedHashSet<String>()
+        var searchQuery = ""
         var isSponsoredOrRecommended = false
         var hasVideoPlayer = false
         var surfaceType = "feed"
@@ -241,6 +248,12 @@ object RecommendationFeedProtector {
             val className = node.className?.toString()?.lowercase(Locale.US).orEmpty()
             val rawText = node.text?.toString()?.trim().orEmpty()
             val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+
+            if (searchQuery.isEmpty() && rawText.length in 2..120 &&
+                (node.isEditable || viewId.contains("search") || viewId.contains("query"))
+            ) {
+                searchQuery = rawText
+            }
 
             if (viewId.contains("video") || viewId.contains("player") ||
                 viewId.contains("reel") || viewId.contains("short") ||
@@ -302,6 +315,8 @@ object RecommendationFeedProtector {
             if (surfaceType == "feed") surfaceType = "for_you_video"
         }
 
+        val isLayoutInaccessible = textSnippets.isEmpty() && urls.isEmpty() && searchQuery.isEmpty()
+
         return ExtractedFeedCard(
             platformKey = platformKey,
             surfaceType = surfaceType,
@@ -309,7 +324,9 @@ object RecommendationFeedProtector {
             hashtags = hashtags.toList(),
             urls = urls.toList(),
             isSponsoredOrRecommended = isSponsoredOrRecommended,
-            hasVideoPlayer = hasVideoPlayer
+            hasVideoPlayer = hasVideoPlayer,
+            searchQuery = searchQuery,
+            isLayoutInaccessible = isLayoutInaccessible
         )
     }
 

@@ -95,10 +95,16 @@ class AegisVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                if (ContentFilterEngine.isPermanentLockArmed()) {
+                if (ContentFilterEngine.isTotalProtectionArmed() ||
+                    ContentFilterEngine.isPermanentLockArmed()
+                ) {
                     startFirewall()
                     return START_STICKY
                 }
+                stopFirewall()
+                return START_NOT_STICKY
+            }
+            ACTION_FORCE_DEACTIVATE -> {
                 stopFirewall()
                 return START_NOT_STICKY
             }
@@ -111,9 +117,11 @@ class AegisVpnService : VpnService() {
 
     private fun startFirewall() {
         startForegroundNotification()
-        if (_isRunning.value && tunInterface != null && vpnJob?.isActive == true) {
+        if (_isRunning.value && _isInterfaceEstablished.value && tunInterface != null && vpnJob?.isActive == true) {
             return
         }
+        _isStarting.value = true
+        _isInterfaceEstablished.value = false
         runCatching { tunInterface?.close() }
         tunInterface = null
         vpnJob?.cancel()
@@ -145,7 +153,11 @@ class AegisVpnService : VpnService() {
                 val pfd = builder.establish()
                 if (pfd == null) {
                     Log.w(TAG, "Failed to establish local VPN interface")
+                    _isStarting.value = false
+                    _isInterfaceEstablished.value = false
                     _isRunning.value = false
+                    _dnsOperational.value = false
+                    _lastVpnError.value = "Android denied or revoked local VPN TUN interface"
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return@launch
@@ -153,8 +165,14 @@ class AegisVpnService : VpnService() {
 
                 localPfd = pfd
                 tunInterface = pfd
+                consecutiveDnsFailures.set(0)
+                _isStarting.value = false
+                _isInterfaceEstablished.value = true
+                _dnsOperational.value = true
+                _lastVpnError.value = null
                 _isRunning.value = true
                 registerNetworkSwitchCallback()
+                SystemGuardChecker.clearAttentionNotification(applicationContext)
                 repository.setVpnDesiredActive(true)
 
                 // Observe DNS provider changes only while TUN is active
@@ -171,50 +189,51 @@ class AegisVpnService : VpnService() {
                 while (isActive) {
                     val length = try {
                         input.read(buffer)
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        Log.w(TAG, "TUN read stream closed", e)
                         break
                     }
                     if (length <= 0) continue
 
                     val packetCopy = buffer.copyOf(length)
-                    val parsed = DnsPacketCodec.parseDnsPacket(packetCopy, length) ?: continue
-                    val domain = parsed.queryDomain ?: continue
-
-                    val filterResult = ContentFilterEngine.evaluateDomain(domain)
-                    if (filterResult.blocked) {
-                        val nxPayload = DnsPacketCodec.buildNxDomainDnsPayload(parsed.dnsPayload)
-                        val responsePacket = DnsPacketCodec.buildDnsResponse(parsed, nxPayload)
-                        synchronized(output) {
-                            runCatching { output.write(responsePacket) }
+                    launch {
+                        val result = processDnsPacket(
+                            packetBytes = packetCopy,
+                            length = length,
+                            forwardUpstream = { dnsPayload -> forwardToUpstreamDns(dnsPayload) }
+                        )
+                        val responsePacket = result.responsePacket
+                        if (responsePacket != null) {
+                            synchronized(output) {
+                                runCatching { output.write(responsePacket) }
+                                    .onFailure { writeErr ->
+                                        Log.w(TAG, "Failed to write DNS response to TUN interface", writeErr)
+                                        _dnsErrorsCount.value = _dnsErrorsCount.value + 1L
+                                    }
+                            }
                         }
-                        launch {
+                        if (result.disposition == DnsPacketDisposition.BLOCKED_NXDOMAIN && result.domain != null) {
                             repository.recordBlockedEvent(
                                 platformKey = "dns_network",
                                 platformName = "Network / Browser",
                                 layer = ShieldLayers.DNS_FIREWALL,
-                                matchedRule = "$domain (${filterResult.category})"
+                                matchedRule = "${result.domain} (${result.matchedCategory ?: "Blocked"})"
                             )
-                        }
-                    } else {
-                        // Forward non-blocked query to SafeSearch-enforcing upstream DNS asynchronously
-                        launch {
-                            val upstreamPayload = forwardToUpstreamDns(parsed.dnsPayload)
-                            if (upstreamPayload != null) {
-                                val responsePacket = DnsPacketCodec.buildDnsResponse(parsed, upstreamPayload)
-                                synchronized(output) {
-                                    runCatching { output.write(responsePacket) }
-                                }
-                            }
                         }
                     }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "VPN firewall loop interrupted", e)
+                _dnsErrorsCount.value = _dnsErrorsCount.value + 1L
+                _lastVpnError.value = "VPN firewall loop error: ${e.message ?: "unexpected failure"}"
+                _dnsOperational.value = false
             } finally {
+                _isStarting.value = false
                 settingsCollectorJob?.cancel()
                 if (localPfd != null && tunInterface === localPfd) {
                     runCatching { localPfd.close() }
                     tunInterface = null
+                    _isInterfaceEstablished.value = false
                     _isRunning.value = false
                 }
             }
@@ -223,8 +242,21 @@ class AegisVpnService : VpnService() {
 
     private fun forwardToUpstreamDns(dnsQuery: ByteArray): ByteArray? {
         val provider = activeUpstreamDns
-        return queryUpstream(provider.primaryIp, dnsQuery)
+        val resp = queryUpstream(provider.primaryIp, dnsQuery)
             ?: queryUpstream(provider.secondaryIp, dnsQuery)
+        if (resp != null) {
+            consecutiveDnsFailures.set(0)
+            _dnsOperational.value = true
+            _lastVpnError.value = null
+        } else {
+            val fails = consecutiveDnsFailures.incrementAndGet()
+            Log.w(TAG, "Upstream DNS (${provider.displayName}) failed to respond (consecutive=$fails)")
+            if (fails >= DNS_FAILURE_THRESHOLD) {
+                _dnsOperational.value = false
+                _lastVpnError.value = "Upstream DNS (${provider.displayName}) unreachable ($fails timeouts)"
+            }
+        }
+        return resp
     }
 
     private fun queryUpstream(serverIp: String, dnsQuery: ByteArray): ByteArray? {
@@ -232,6 +264,7 @@ class AegisVpnService : VpnService() {
         return try {
             socket = DatagramSocket()
             if (!protect(socket)) {
+                Log.w(TAG, "VpnService.protect(socket) returned false for upstream $serverIp")
                 return null
             }
             socket.soTimeout = 2500
@@ -243,7 +276,8 @@ class AegisVpnService : VpnService() {
             val recvPacket = DatagramPacket(respBuf, respBuf.size)
             socket.receive(recvPacket)
             respBuf.copyOf(recvPacket.length)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Upstream DNS UDP query to $serverIp failed: ${e.message}")
             null
         } finally {
             runCatching { socket?.close() }
@@ -256,6 +290,8 @@ class AegisVpnService : VpnService() {
         tunInterface = null
         vpnJob?.cancel()
         vpnJob = null
+        _isStarting.value = false
+        _isInterfaceEstablished.value = false
         _isRunning.value = false
         serviceScope.launch {
             repository.setVpnDesiredActive(false)
@@ -307,6 +343,16 @@ class AegisVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        _lastVpnError.value = "VPN connection revoked externally in Android Settings"
+        _dnsOperational.value = false
+        _isInterfaceEstablished.value = false
+        _isStarting.value = false
+        if (ContentFilterEngine.isTotalProtectionArmed()) {
+            SystemGuardChecker.notifyProtectionNeedsAttention(
+                applicationContext,
+                "DNS Firewall VPN was disconnected. Tap to restore Total Protection."
+            )
+        }
         stopFirewall()
         super.onRevoke()
     }
@@ -315,15 +361,32 @@ class AegisVpnService : VpnService() {
         unregisterNetworkSwitchCallback()
         runCatching { tunInterface?.close() }
         tunInterface = null
+        _isStarting.value = false
+        _isInterfaceEstablished.value = false
         _isRunning.value = false
         serviceScope.cancel()
         super.onDestroy()
     }
 
+    enum class DnsPacketDisposition {
+        IGNORED,
+        BLOCKED_NXDOMAIN,
+        FORWARDED,
+        UPSTREAM_FAILED
+    }
+
+    data class DnsPacketHandlingResult(
+        val disposition: DnsPacketDisposition,
+        val domain: String? = null,
+        val matchedCategory: String? = null,
+        val responsePacket: ByteArray? = null
+    )
+
     companion object {
         private const val TAG = "AegisVpnService"
         private const val CHANNEL_ID = "aegis_vpn_shield_channel"
         private const val NOTIFICATION_ID = 4109
+        private const val DNS_FAILURE_THRESHOLD = 5
         private const val LOCAL_VPN_ADDRESS = "10.88.0.1"
         private const val LOCAL_DNS_SERVER = "10.88.0.2"
         private const val LOCAL_VPN_IPV6_ADDRESS = "fd00:ae61:5::1"
@@ -331,14 +394,103 @@ class AegisVpnService : VpnService() {
 
         const val ACTION_START = "com.example.action.START_VPN_SHIELD"
         const val ACTION_STOP = "com.example.action.STOP_VPN_SHIELD"
+        const val ACTION_FORCE_DEACTIVATE = "com.example.action.FORCE_DEACTIVATE_VPN"
+
+        private val consecutiveDnsFailures = java.util.concurrent.atomic.AtomicInteger(0)
+
+        private val _isStarting = MutableStateFlow(false)
+        val isStarting: StateFlow<Boolean> = _isStarting.asStateFlow()
+
+        private val _isInterfaceEstablished = MutableStateFlow(false)
+        val isInterfaceEstablished: StateFlow<Boolean> = _isInterfaceEstablished.asStateFlow()
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _dnsOperational = MutableStateFlow(true)
+        val dnsOperational: StateFlow<Boolean> = _dnsOperational.asStateFlow()
+
+        private val _lastVpnError = MutableStateFlow<String?>(null)
+        val lastVpnError: StateFlow<String?> = _lastVpnError.asStateFlow()
+
+        private val _dnsRequestsReceived = MutableStateFlow(0L)
+        val dnsRequestsReceived: StateFlow<Long> = _dnsRequestsReceived.asStateFlow()
+
+        private val _dnsRequestsBlocked = MutableStateFlow(0L)
+        val dnsRequestsBlocked: StateFlow<Long> = _dnsRequestsBlocked.asStateFlow()
+
+        private val _dnsRequestsForwarded = MutableStateFlow(0L)
+        val dnsRequestsForwarded: StateFlow<Long> = _dnsRequestsForwarded.asStateFlow()
+
+        private val _dnsErrorsCount = MutableStateFlow(0L)
+        val dnsErrorsCount: StateFlow<Long> = _dnsErrorsCount.asStateFlow()
+
+        /**
+         * Core DNS firewall packet pipeline shared by runtime TUN loop and automated tests:
+         * parses IPv4/IPv6 UDP DNS packet, evaluates adult-domain/TLD rules, returns an instant
+         * NXDOMAIN packet for blocked queries, or forwards allowed queries upstream.
+         */
+        fun processDnsPacket(
+            packetBytes: ByteArray,
+            length: Int,
+            forwardUpstream: (ByteArray) -> ByteArray?
+        ): DnsPacketHandlingResult {
+            val parsed = DnsPacketCodec.parseDnsPacket(packetBytes, length)
+                ?: return DnsPacketHandlingResult(DnsPacketDisposition.IGNORED)
+            val domain = parsed.queryDomain
+                ?: return DnsPacketHandlingResult(DnsPacketDisposition.IGNORED)
+
+            _dnsRequestsReceived.value = _dnsRequestsReceived.value + 1L
+
+            val filterResult = ContentFilterEngine.evaluateDomain(domain)
+            if (filterResult.blocked) {
+                val nxPayload = DnsPacketCodec.buildNxDomainDnsPayload(parsed.dnsPayload)
+                val responsePacket = DnsPacketCodec.buildDnsResponse(parsed, nxPayload)
+                _dnsRequestsBlocked.value = _dnsRequestsBlocked.value + 1L
+                return DnsPacketHandlingResult(
+                    disposition = DnsPacketDisposition.BLOCKED_NXDOMAIN,
+                    domain = domain,
+                    matchedCategory = filterResult.category,
+                    responsePacket = responsePacket
+                )
+            }
+
+            val upstreamPayload = forwardUpstream(parsed.dnsPayload)
+            if (upstreamPayload != null) {
+                val responsePacket = DnsPacketCodec.buildDnsResponse(parsed, upstreamPayload)
+                _dnsRequestsForwarded.value = _dnsRequestsForwarded.value + 1L
+                return DnsPacketHandlingResult(
+                    disposition = DnsPacketDisposition.FORWARDED,
+                    domain = domain,
+                    responsePacket = responsePacket
+                )
+            }
+
+            _dnsErrorsCount.value = _dnsErrorsCount.value + 1L
+            return DnsPacketHandlingResult(
+                disposition = DnsPacketDisposition.UPSTREAM_FAILED,
+                domain = domain
+            )
+        }
+
+        internal fun resetTelemetryForTests() {
+            consecutiveDnsFailures.set(0)
+            _isStarting.value = false
+            _isInterfaceEstablished.value = false
+            _isRunning.value = false
+            _dnsOperational.value = true
+            _lastVpnError.value = null
+            _dnsRequestsReceived.value = 0L
+            _dnsRequestsBlocked.value = 0L
+            _dnsRequestsForwarded.value = 0L
+            _dnsErrorsCount.value = 0L
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, AegisVpnService::class.java).apply {
                 action = ACTION_START
             }
+            _isStarting.value = true
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
@@ -346,6 +498,9 @@ class AegisVpnService : VpnService() {
                     context.startService(intent)
                 }
             }.onFailure { e ->
+                _isStarting.value = false
+                _isInterfaceEstablished.value = false
+                _lastVpnError.value = "Unable to start VPN service: ${e.message ?: "foreground blocked"}"
                 Log.w(TAG, "Unable to start VPN foreground service right now", e)
             }
         }
@@ -353,6 +508,13 @@ class AegisVpnService : VpnService() {
         fun stop(context: Context) {
             val intent = Intent(context, AegisVpnService::class.java).apply {
                 action = ACTION_STOP
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun forceDeactivate(context: Context) {
+            val intent = Intent(context, AegisVpnService::class.java).apply {
+                action = ACTION_FORCE_DEACTIVATE
             }
             runCatching { context.startService(intent) }
         }

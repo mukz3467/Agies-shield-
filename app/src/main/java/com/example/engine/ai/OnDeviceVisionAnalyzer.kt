@@ -3,6 +3,7 @@ package com.example.engine.ai
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Bitmap
 import android.os.Build
+import android.util.Log
 import android.util.LruCache
 import android.view.Display
 import androidx.annotation.RequiresApi
@@ -12,24 +13,48 @@ import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
+
+enum class VisionRuntimeState {
+    /** Supported on this OS and initialized, awaiting next sampled frame. */
+    READY,
+
+    /** Actively completing on-device frame sampling + OCR + image labeling. */
+    ACTIVE,
+
+    /** Unavailable on this device (Android < 11 or screenshot permission denied/unavailable). */
+    UNAVAILABLE,
+
+    /** Runtime ML Kit or screen capture failures exceeded threshold. */
+    FAILED
+}
 
 data class OnDeviceVisualSignals(
     val ocrText: String,
     val imageLabels: List<Pair<String, Float>>,
-    val visualFeatures: VisualFrameFeatures
+    val visualFeatures: VisualFrameFeatures,
+    val ocrSucceeded: Boolean = true,
+    val labelerSucceeded: Boolean = true
 )
 
 /**
- * 100% On-Device ML Kit + Visual Frame Sampler for permitted Accessibility screen frames (API 30+).
+ * On-Device ML Kit + Visual Frame Sampler for permitted Accessibility screen frames (API 30+).
  *
- * Privacy & Low-RAM Guarantees:
- * - Zero screenshots are ever saved to storage or uploaded off-device.
+ * Honest Capabilities & Resource Safety:
+ * - Zero screenshots are saved to disk or uploaded off-device.
+ * - Uses throttled frame sampling (not every video frame) to protect battery & low-RAM devices.
  * - HardwareBuffer is immediately converted to a downscaled software bitmap (max 320px wide)
  *   and recycled immediately after inference.
- * - Perceptual dHash LRU cache (32 frames) skips ML inference on static or repeated frames.
+ * - ML Kit image labeling is a general scene/object labeler (not a dedicated NSFW classifier);
+ *   results are combined with OCR, captions, hashtags, URLs, and safe-context rules.
+ * - Explicitly tracks runtime failures via [runtimeState] and [lastError] so failures are
+ *   surfaced honestly in Protection Status rather than masked as active protection.
  */
 class OnDeviceVisionAnalyzer {
 
@@ -46,19 +71,47 @@ class OnDeviceVisionAnalyzer {
 
     private val frameCache = object : LruCache<Long, OnDeviceVisualSignals>(MAX_CACHED_FRAMES) {}
 
+    init {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            _runtimeState.value = VisionRuntimeState.UNAVAILABLE
+            _lastError.value = "Android 11+ (API 30) is required for on-device screen frame sampling"
+        }
+    }
+
     /**
      * Captures a single permitted on-device display frame on Android 11+ (API 30+),
      * downscales it immediately, runs cached/on-device ML Kit OCR + Image Labeling +
-     * skin-cluster analysis, and recycles all bitmap memory before returning.
+     * low-RAM frame heuristics, and recycles all bitmap memory before returning.
      */
     suspend fun sampleAndAnalyzeScreen(
         service: AccessibilityService,
         executor: Executor
     ): OnDeviceVisualSignals? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        val bitmap = captureDownscaledBitmapApi30(service, executor) ?: return null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            _runtimeState.value = VisionRuntimeState.UNAVAILABLE
+            _lastError.value = "Android 11+ (API 30) is required for on-device screen frame sampling"
+            return null
+        }
+
+        val captureOutcome = captureDownscaledBitmapApi30(service, executor)
+        val bitmap = when (captureOutcome) {
+            is CaptureOutcome.Success -> captureOutcome.bitmap
+            CaptureOutcome.SecureOrProtectedWindow -> {
+                // Normal on DRM/banking/secure screens — do not mark visual engine permanently failed
+                return null
+            }
+            is CaptureOutcome.Failed -> {
+                recordRuntimeFailure(captureOutcome.reason, isPermanentUnavailable = captureOutcome.unavailable)
+                return null
+            }
+        }
+
         return try {
             analyzeBitmapOnDevice(bitmap)
+        } catch (t: Throwable) {
+            Log.w(TAG, "On-device visual frame analysis failed", t)
+            recordRuntimeFailure("Visual analysis error: ${t.message ?: t.javaClass.simpleName}", isPermanentUnavailable = false)
+            null
         } finally {
             if (!bitmap.isRecycled) {
                 bitmap.recycle()
@@ -72,26 +125,48 @@ class OnDeviceVisionAnalyzer {
         // Fast-path cache hit for unchanged/repeated video frames or recommendation cards
         synchronized(frameCache) {
             frameCache.get(features.frameHash)?.let { cached ->
+                _runtimeState.value = VisionRuntimeState.ACTIVE
+                _lastError.value = null
+                consecutiveFailures.set(0)
                 return cached
             }
         }
 
         val inputImage = InputImage.fromBitmap(bitmap, 0)
 
+        var ocrOk = false
         val ocrText = runCatching {
-            val result = textRecognizer.process(inputImage).awaitOrNull()
-            result?.text?.replace(Regex("\\s+"), " ")?.trim()?.take(280).orEmpty()
+            val result = textRecognizer.process(inputImage).awaitOrThrow()
+            ocrOk = true
+            result.text.replace(Regex("\\s+"), " ").trim().take(280)
+        }.onFailure { e ->
+            Log.w(TAG, "On-device ML Kit OCR inference failed", e)
         }.getOrDefault("")
 
+        var labelerOk = false
         val labels = runCatching {
-            val result = imageLabeler.process(inputImage).awaitOrNull().orEmpty()
+            val result = imageLabeler.process(inputImage).awaitOrThrow()
+            labelerOk = true
             result.map { it.text to it.confidence }.take(10)
+        }.onFailure { e ->
+            Log.w(TAG, "On-device ML Kit Image Labeling inference failed", e)
         }.getOrDefault(emptyList())
+
+        if (!ocrOk && !labelerOk) {
+            recordRuntimeFailure("On-device ML Kit OCR and Image Labeling failed", isPermanentUnavailable = false)
+        } else {
+            consecutiveFailures.set(0)
+            _runtimeState.value = VisionRuntimeState.ACTIVE
+            _lastError.value = null
+            _framesAnalyzedCount.value = _framesAnalyzedCount.value + 1L
+        }
 
         val signals = OnDeviceVisualSignals(
             ocrText = ocrText,
             imageLabels = labels,
-            visualFeatures = features
+            visualFeatures = features,
+            ocrSucceeded = ocrOk,
+            labelerSucceeded = labelerOk
         )
 
         synchronized(frameCache) {
@@ -100,11 +175,30 @@ class OnDeviceVisionAnalyzer {
         return signals
     }
 
+    private fun recordRuntimeFailure(reason: String, isPermanentUnavailable: Boolean) {
+        Log.w(TAG, "Visual sampling health issue: $reason")
+        _lastError.value = reason
+        if (isPermanentUnavailable) {
+            _runtimeState.value = VisionRuntimeState.UNAVAILABLE
+            return
+        }
+        val fails = consecutiveFailures.incrementAndGet()
+        if (fails >= FAILURE_THRESHOLD) {
+            _runtimeState.value = VisionRuntimeState.FAILED
+        }
+    }
+
+    private sealed interface CaptureOutcome {
+        data class Success(val bitmap: Bitmap) : CaptureOutcome
+        data object SecureOrProtectedWindow : CaptureOutcome
+        data class Failed(val reason: String, val unavailable: Boolean) : CaptureOutcome
+    }
+
     @RequiresApi(Build.VERSION_CODES.R)
     private suspend fun captureDownscaledBitmapApi30(
         service: AccessibilityService,
         executor: Executor
-    ): Bitmap? = suspendCancellableCoroutine { cont ->
+    ): CaptureOutcome = suspendCancellableCoroutine { cont ->
         runCatching {
             service.takeScreenshot(
                 Display.DEFAULT_DISPLAY,
@@ -135,19 +229,52 @@ class OnDeviceVisionAnalyzer {
                             runCatching { hardwareBuffer.close() }
                         }
                         if (cont.isActive) {
-                            cont.resume(downscaled)
+                            if (downscaled != null) {
+                                cont.resume(CaptureOutcome.Success(downscaled))
+                            } else {
+                                cont.resume(
+                                    CaptureOutcome.Failed(
+                                        reason = "Failed to decode sampled screen buffer",
+                                        unavailable = false
+                                    )
+                                )
+                            }
                         } else {
                             downscaled?.recycle()
                         }
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        if (cont.isActive) cont.resume(null)
+                        if (!cont.isActive) return
+                        val outcome = when (errorCode) {
+                            AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
+                                CaptureOutcome.Failed(
+                                    reason = "Accessibility service lacks screenshot capability on this device",
+                                    unavailable = true
+                                )
+                            AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
+                                CaptureOutcome.SecureOrProtectedWindow
+                            AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
+                                CaptureOutcome.SecureOrProtectedWindow
+                            else ->
+                                CaptureOutcome.Failed(
+                                    reason = "Screen sampling failed (Android error code $errorCode)",
+                                    unavailable = false
+                                )
+                        }
+                        cont.resume(outcome)
                     }
                 }
             )
-        }.onFailure {
-            if (cont.isActive) cont.resume(null)
+        }.onFailure { e ->
+            if (cont.isActive) {
+                cont.resume(
+                    CaptureOutcome.Failed(
+                        reason = "Screen capture unsupported: ${e.message ?: e.javaClass.simpleName}",
+                        unavailable = e is SecurityException || e is UnsupportedOperationException
+                    )
+                )
+            }
         }
     }
 
@@ -168,20 +295,52 @@ class OnDeviceVisionAnalyzer {
         synchronized(frameCache) { frameCache.evictAll() }
     }
 
-    private suspend fun <T> Task<T>.awaitOrNull(): T? = suspendCancellableCoroutine { cont ->
+    private suspend fun <T> Task<T>.awaitOrThrow(): T = suspendCancellableCoroutine { cont ->
         addOnSuccessListener { result ->
             if (cont.isActive) cont.resume(result)
         }
-        addOnFailureListener {
-            if (cont.isActive) cont.resume(null)
+        addOnFailureListener { ex ->
+            if (cont.isActive) cont.resumeWith(Result.failure(ex))
         }
         addOnCanceledListener {
-            if (cont.isActive) cont.resume(null)
+            if (cont.isActive) cont.resumeWith(Result.failure(IllegalStateException("ML Kit task cancelled")))
         }
     }
 
     companion object {
+        private const val TAG = "OnDeviceVisionAnalyzer"
         private const val MAX_ANALYSIS_WIDTH = 320
         private const val MAX_CACHED_FRAMES = 32
+        private const val FAILURE_THRESHOLD = 3
+
+        private val consecutiveFailures = AtomicInteger(0)
+
+        private val _runtimeState = MutableStateFlow(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                VisionRuntimeState.READY
+            } else {
+                VisionRuntimeState.UNAVAILABLE
+            }
+        )
+        val runtimeState: StateFlow<VisionRuntimeState> = _runtimeState.asStateFlow()
+
+        private val _lastError = MutableStateFlow<String?>(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                null
+            } else {
+                "Android 11+ (API 30) is required for on-device screen frame sampling"
+            }
+        )
+        val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+        private val _framesAnalyzedCount = MutableStateFlow(0L)
+        val framesAnalyzedCount: StateFlow<Long> = _framesAnalyzedCount.asStateFlow()
+
+        internal fun resetRuntimeHealth(supportedSdk: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            consecutiveFailures.set(0)
+            _runtimeState.value = if (supportedSdk) VisionRuntimeState.READY else VisionRuntimeState.UNAVAILABLE
+            _lastError.value = if (supportedSdk) null else "Android 11+ (API 30) is required for on-device screen frame sampling"
+            _framesAnalyzedCount.value = 0L
+        }
     }
 }

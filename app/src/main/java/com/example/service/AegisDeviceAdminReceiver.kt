@@ -10,6 +10,6 @@ import android.content.Intent
  */
 class AegisDeviceAdminReceiver : DeviceAdminReceiver() {
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
-        return "Aegis Shield Permanent Lock protects your focus and recovery."
+        return "Aegis Shield Device Admin helps deter impulsive removal while protection is active."
     }
 }

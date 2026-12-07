@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Aegis Shield</string>
-    <string name="accessibility_service_description">Aegis Shield inspects search bars, URL fields, and visible social media recommendation cards across Facebook, Instagram, TikTok, YouTube, Snapchat, Reddit, X, and browsers using 100% on-device AI classification and OCR/vision sampling to conceal or skip explicit and sexually suggestive content, auto-exit Reels/Explore/Shorts/Spotlight feeds 24/7, and prevent accidental disabling while Strict Lock is armed. Zero screenshots or personal data ever leave your phone.</string>
-    <string name="device_admin_description">Prevents impulsive uninstallation of Aegis Shield while your Strict Accountability Lock is active.</string>
+    <string name="accessibility_service_description">Aegis Shield inspects visible search bars, URL fields, and social media recommendation cards across supported apps (Facebook, Instagram, TikTok, YouTube, Snapchat, Reddit, X, and browsers) using on-device content classification and Android 11+ OCR/vision sampling to conceal or skip explicit and sexually suggestive content, exit Reels/Explore/Shorts/Spotlight feeds, and deter accidental disabling while protection is armed. Screenshots and text stay on your device.</string>
+    <string name="device_admin_description">Helps deter impulsive uninstallation of Aegis Shield while protection is active.</string>
     <string name="vpn_notification_channel_name">Aegis Shield Protection</string>
     <string name="vpn_notification_channel_desc">Persistent status notification for the on-device adult DNS firewall.</string>
     <string name="vpn_notification_title">Aegis Shield Active</string>
-    <string name="vpn_notification_text">100% on-device DNS &amp; SafeSearch protection armed</string>
+    <string name="vpn_notification_text">On-device DNS &amp; SafeSearch protection armed</string>
 
     <!-- Actions & Accessibility -->
     <string name="cd_shield_orb">3D Aegis security shield status centerpiece</string>

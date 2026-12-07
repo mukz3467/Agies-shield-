@@ -22,6 +22,7 @@ data class FilterConfigSnapshot(
     val enabledPlatforms: Set<String> = emptySet(),
     val strictLockArmed: Boolean = false,
     val permanentLockArmed: Boolean = false,
+    val totalProtectionArmed: Boolean = false,
     val aiSocialShieldEnabled: Boolean = true,
     val strictSocialAiMode: Boolean = true,
     val onDeviceVisualSamplingEnabled: Boolean = true
@@ -54,6 +55,7 @@ object ContentFilterEngine {
         enabledPlatforms: Set<String>,
         strictLockArmed: Boolean,
         permanentLockArmed: Boolean,
+        totalProtectionArmed: Boolean = false,
         aiSocialShieldEnabled: Boolean = true,
         strictSocialAiMode: Boolean = true,
         onDeviceVisualSamplingEnabled: Boolean = true
@@ -69,18 +71,20 @@ object ContentFilterEngine {
             .filter { it.length >= 2 }
             .toSet()
 
+        val strongArmed = permanentLockArmed || totalProtectionArmed
         configRef.set(
             FilterConfigSnapshot(
-                blockAdultSites = blockAdultSites || permanentLockArmed,
-                blockAdultKeywords = blockAdultKeywords || permanentLockArmed,
-                blockAdultTlds = blockAdultTlds || permanentLockArmed,
-                enforceSafeSearch = enforceSafeSearch || permanentLockArmed,
+                blockAdultSites = blockAdultSites || strongArmed,
+                blockAdultKeywords = blockAdultKeywords || strongArmed,
+                blockAdultTlds = blockAdultTlds || strongArmed,
+                enforceSafeSearch = enforceSafeSearch || strongArmed,
                 customDomains = domains,
                 customKeywords = keywords,
                 enabledPlatforms = enabledPlatforms,
-                strictLockArmed = strictLockArmed || permanentLockArmed,
+                strictLockArmed = strictLockArmed || strongArmed,
                 permanentLockArmed = permanentLockArmed,
-                aiSocialShieldEnabled = aiSocialShieldEnabled || permanentLockArmed,
+                totalProtectionArmed = totalProtectionArmed,
+                aiSocialShieldEnabled = aiSocialShieldEnabled || strongArmed,
                 strictSocialAiMode = strictSocialAiMode,
                 onDeviceVisualSamplingEnabled = onDeviceVisualSamplingEnabled
             )
@@ -91,13 +95,15 @@ object ContentFilterEngine {
 
     fun isPlatformProtected(platformKey: String): Boolean {
         val cfg = configRef.get()
-        if (cfg.permanentLockArmed) return true
+        if (cfg.permanentLockArmed || cfg.totalProtectionArmed) return true
         return cfg.enabledPlatforms.isEmpty() || platformKey in cfg.enabledPlatforms
     }
 
     fun isStrictLockArmed(): Boolean = configRef.get().strictLockArmed
 
     fun isPermanentLockArmed(): Boolean = configRef.get().permanentLockArmed
+
+    fun isTotalProtectionArmed(): Boolean = configRef.get().totalProtectionArmed || configRef.get().permanentLockArmed
 
     fun isAiSocialShieldEnabled(): Boolean = configRef.get().aiSocialShieldEnabled
 
@@ -106,16 +112,21 @@ object ContentFilterEngine {
     fun isOnDeviceVisualSamplingEnabled(): Boolean = configRef.get().onDeviceVisualSamplingEnabled
 
     /**
-     * Synchronously primes strict/permanent lock flags from SharedPreferences on process boot
-     * before async DataStore loading finishes, eliminating the cold-start uninstall race.
+     * Synchronously primes strict/permanent/total-protection flags from SharedPreferences on process boot
+     * before async DataStore loading finishes, eliminating cold-start races.
      */
-    fun bootstrapLockStateSync(strictArmed: Boolean, permanentArmed: Boolean) {
-        if (!strictArmed && !permanentArmed) return
+    fun bootstrapLockStateSync(
+        strictArmed: Boolean,
+        permanentArmed: Boolean,
+        totalProtectionArmed: Boolean = false
+    ) {
+        if (!strictArmed && !permanentArmed && !totalProtectionArmed) return
         val current = configRef.get()
         configRef.set(
             current.copy(
-                strictLockArmed = current.strictLockArmed || strictArmed || permanentArmed,
-                permanentLockArmed = current.permanentLockArmed || permanentArmed
+                strictLockArmed = current.strictLockArmed || strictArmed || permanentArmed || totalProtectionArmed,
+                permanentLockArmed = current.permanentLockArmed || permanentArmed,
+                totalProtectionArmed = current.totalProtectionArmed || totalProtectionArmed
             )
         )
     }
@@ -228,7 +239,8 @@ object ContentFilterEngine {
         configRef.set(
             current.copy(
                 strictLockArmed = false,
-                permanentLockArmed = false
+                permanentLockArmed = false,
+                totalProtectionArmed = false
             )
         )
     }

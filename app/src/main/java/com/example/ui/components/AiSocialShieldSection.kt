@@ -78,8 +78,6 @@ import com.example.ui.viewmodel.AegisUiState
 @Composable
 fun AiSocialContentShieldSection(
     uiState: AegisUiState,
-    onToggleStrictSocialAi: (Boolean) -> Unit,
-    onToggleOnDeviceVision: (Boolean) -> Unit,
     onOpenPlatformSafetyGuide: () -> Unit,
     onAddBlockedHandle: (String) -> Unit,
     onDeleteBlockedRule: (Long) -> Unit,
@@ -135,7 +133,7 @@ fun AiSocialContentShieldSection(
                         text = if (isActive) {
                             "ON-DEVICE MULTI-LAYER FEED FILTER"
                         } else {
-                            "ENABLE SOCIAL GUARD TO ACTIVATE"
+                            "ACTIVATED BY ONE-TAP PROTECTION"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = InkCharcoal
@@ -211,31 +209,39 @@ fun AiSocialContentShieldSection(
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
 
-        // Strict Protection Mode Toggle
-        AiControlRow(
-            icon = Icons.Filled.Policy,
-            title = "Strict Protection Mode",
-            subtitle = "Prioritizes blocking uncertain sexualized recommendations & previews",
-            checked = strictMode,
-            onCheckedChange = onToggleStrictSocialAi,
-            testTagName = "strict_social_ai_switch"
-        )
+        // Auto-configured mode readout (toggles live in Advanced Settings)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(PorcelainSurface)
+                .border(1.dp, CeramicBorder, RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = if (strictMode) Icons.Filled.Policy else Icons.Filled.RemoveRedEye,
+                contentDescription = null,
+                tint = PitchBlack,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = buildString {
+                    append(if (strictMode) "Strict AI Filter: ON" else "Balanced AI Filter")
+                    append(" • ")
+                    append(if (visionEnabled) "On-Device Vision & OCR: ON" else "Vision Sampling: OFF")
+                },
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = InkBlack,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
 
-        Spacer(Modifier.height(10.dp))
-
-        // On-Device Vision & OCR Frame Sampling Toggle
-        AiControlRow(
-            icon = Icons.Filled.RemoveRedEye,
-            title = "On-Device Vision & OCR",
-            subtitle = "Local ML Kit image + text frame sampling (Android 11+, zero uploads)",
-            checked = visionEnabled,
-            onCheckedChange = onToggleOnDeviceVision,
-            testTagName = "on_device_vision_switch"
-        )
-
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
 
         // Official Platform Sensitive-Content Settings Button
         Tactile3DButton(
@@ -352,7 +358,7 @@ fun AiSocialContentShieldSection(
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                             color = PureWhite
                         )
-                        if (!uiState.settings.permanentLockEnabled) {
+                        if (!uiState.settings.totalProtectionEnabled && !uiState.settings.permanentLockEnabled) {
                             Spacer(Modifier.width(5.dp))
                             Icon(
                                 imageVector = Icons.Filled.Close,
@@ -461,64 +467,6 @@ private fun AiMetricTile(
             color = InkCharcoal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-@Composable
-private fun AiControlRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    testTagName: String
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(PorcelainSurface)
-            .border(
-                width = 1.2.dp,
-                color = if (checked) PitchBlack else CeramicBorder,
-                shape = RoundedCornerShape(14.dp)
-            )
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(PitchBlack),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = PureWhite,
-                modifier = Modifier.size(18.dp)
-            )
-        }
-        Spacer(Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                color = InkBlack
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = InkCharcoal
-            )
-        }
-        Spacer(Modifier.width(8.dp))
-        Sculpted3DSwitch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            testTagName = testTagName
         )
     }
 }

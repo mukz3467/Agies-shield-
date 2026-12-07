@@ -4,20 +4,23 @@ import com.example.engine.ContentFilterEngine
 import java.util.Locale
 
 /**
- * Multi-layer on-device AI content classification engine.
+ * Multi-layer on-device content classification engine.
  *
  * Fuses:
  * 1) URL / domain & suspicious redirect link checks
- * 2) Captions, hashtags, metadata & on-device ML Kit OCR text analysis
- * 3) On-device ML Kit image classification labels
- * 4) Low-RAM visual skin-cluster frame features
+ * 2) Search queries, visible screen text, captions, hashtags & on-device ML Kit OCR text
+ * 3) On-device ML Kit general image labels (used ONLY as corroborating scene/apparel context,
+ *    never misrepresented as a dedicated adult-content model)
+ * 4) Low-RAM visual viewport/grid skin heuristics (never classifies sexual content alone)
  * 5) Safe-context immunity so medical, educational, family, sports, or art content is
- *    NEVER flagged solely due to skin exposure.
+ *    not blocked solely due to visible skin.
+ * 6) Explicit [ContentCategory]: SAFE, ADULT_OR_SEXUAL, SUGGESTIVE, UNKNOWN.
  */
 object OnDeviceContentClassifier {
 
     fun classify(input: AiClassificationInput): AiClassificationResult {
         val combinedTextRaw = buildString {
+            if (input.searchQuery.isNotBlank()) append(input.searchQuery).append(' ')
             if (input.captionText.isNotBlank()) append(input.captionText).append(' ')
             if (input.hashtags.isNotEmpty()) append(input.hashtags.joinToString(" ")).append(' ')
             if (input.ocrText.isNotBlank()) append(input.ocrText)
@@ -32,6 +35,31 @@ object OnDeviceContentClassifier {
         )
 
         val matchedSignals = mutableListOf<String>()
+
+        // Explicit UNKNOWN handling when screen/node content is encrypted, hidden, or carries zero inspectable signals
+        val hasAnySignal = combinedTextRaw.isNotEmpty() ||
+            input.urls.isNotEmpty() ||
+            input.imageLabels.isNotEmpty() ||
+            input.visualFeatures != null
+        if (input.isContentInaccessible || !hasAnySignal) {
+            matchedSignals.add(
+                if (input.isContentInaccessible) "inaccessible_or_encrypted_surface" else "insufficient_signals"
+            )
+            return AiClassificationResult(
+                category = ContentCategory.UNKNOWN,
+                riskLevel = ContentRiskLevel.SAFE,
+                confidenceScore = 0f,
+                primaryCategory = ContentSignalCategory.UNKNOWN_UNVERIFIED,
+                reason = if (input.isContentInaccessible) {
+                    "Content layout inaccessible or protected (unknown)"
+                } else {
+                    "Insufficient visible signals to classify (unknown)"
+                },
+                matchedSignals = matchedSignals,
+                contentSignature = signature
+            )
+        }
+
         var score = 0f
         var primaryCategory = ContentSignalCategory.SAFE_CONTEXT
 
@@ -41,6 +69,7 @@ object OnDeviceContentClassifier {
             if (domainMatch.blocked) {
                 matchedSignals.add("domain:${domainMatch.matchedRule}")
                 return AiClassificationResult(
+                    category = ContentCategory.ADULT_OR_SEXUAL,
                     riskLevel = ContentRiskLevel.UNSAFE,
                     confidenceScore = 0.99f,
                     primaryCategory = ContentSignalCategory.BYPASS_REDIRECT,
@@ -61,12 +90,30 @@ object OnDeviceContentClassifier {
             }
         }
 
+        // Layer 1b: Explicit search query check (when search query input is present)
+        if (input.searchQuery.trim().length >= 3) {
+            val queryMatch = ContentFilterEngine.evaluateSearchOrUrl(input.searchQuery)
+            if (queryMatch.blocked) {
+                matchedSignals.add("search_query:${queryMatch.matchedRule}")
+                return AiClassificationResult(
+                    category = ContentCategory.ADULT_OR_SEXUAL,
+                    riskLevel = ContentRiskLevel.UNSAFE,
+                    confidenceScore = 0.98f,
+                    primaryCategory = ContentSignalCategory.EXPLICIT_ADULT,
+                    reason = "Adult search query (${queryMatch.matchedRule})",
+                    matchedSignals = matchedSignals,
+                    contentSignature = signature
+                )
+            }
+        }
+
         // Layer 2: Explicit pornography check over captions, hashtags & OCR text
         if (combinedTextRaw.length >= 3) {
             val explicitMatch = ContentFilterEngine.evaluateVisibleContentHeader(combinedTextRaw)
             if (explicitMatch.blocked) {
                 matchedSignals.add("explicit:${explicitMatch.matchedRule}")
                 return AiClassificationResult(
+                    category = ContentCategory.ADULT_OR_SEXUAL,
                     riskLevel = ContentRiskLevel.UNSAFE,
                     confidenceScore = 0.98f,
                     primaryCategory = ContentSignalCategory.EXPLICIT_ADULT,
@@ -143,7 +190,7 @@ object OnDeviceContentClassifier {
             }
         }
 
-        // Also incorporate existing curated suggestive hashtag/caption detector
+        // Also incorporate curated suggestive hashtag/caption detector
         if (combinedTextRaw.isNotEmpty()) {
             val curatedSuggestive = ContentFilterEngine.evaluateSuggestiveFeedCaption(combinedTextRaw)
             if (curatedSuggestive.blocked) {
@@ -157,7 +204,6 @@ object OnDeviceContentClassifier {
         }
 
         // Layer 3b: Influencer thirst-trap bio/caption & provocative emoji signals
-        // (Catches influencer profiles/videos searched by clean names where captions avoid explicit words)
         if (combinedTextRaw.isNotEmpty() && !strongSafeContext) {
             val emojiHits = PROVOCATIVE_EMOJIS.count { combinedTextRaw.contains(it) }
             if (emojiHits >= 2) {
@@ -189,7 +235,7 @@ object OnDeviceContentClassifier {
             }
         }
 
-        // Layer 4: On-Device ML Kit Image Labels Fusion
+        // Layer 4: On-Device ML Kit General Image Labels (corroborating context only — not a dedicated NSFW model)
         var hasHighRiskIntimateLabel = false
         var hasModerateBodyOrDanceLabel = false
         val intimateLabelThreshold = if (input.strictMode) 0.50f else 0.60f
@@ -216,12 +262,16 @@ object OnDeviceContentClassifier {
             }
         }
 
-        // Layer 5: On-Device Visual Media-Viewport & 3x3 Grid Skin-Cluster Analysis
-        // CRITICAL: Never classify educational/medical/family/sports content as UNSAFE solely due to skin exposure.
+        // Layer 5: On-Device Visual Media-Viewport & 3x3 Grid Skin-Cluster Heuristics.
+        // HONEST LIMITATION: Skin detection alone NEVER proves sexual content.
+        // Without corroborating text/label/URL cues, elevated skin exposure can at most raise
+        // SUGGESTIVE (concealment review) in strict mode — never ADULT_OR_SEXUAL — and safe
+        // medical/educational/family/sports contexts always override raw skin ratios.
         val vf = input.visualFeatures
+        var skinOnlyWithoutCorroboration = false
         if (vf != null && vf.averageLuma > 0.12f) {
             val isHighRiskSocialApp = input.platformKey in HIGH_RISK_VISUAL_SOCIAL_PLATFORMS
-            val extremeExposure = vf.mediaViewportSkinRatio >= 0.48f && vf.centralSkinClusterRatio >= 0.54f
+            val hasCorroboratingSignal = hasSexualizedTextSignal || hasHighRiskIntimateLabel || hasModerateBodyOrDanceLabel
             val highViewportSkin = vf.mediaViewportSkinRatio >= 0.34f ||
                 vf.centralSkinClusterRatio >= 0.44f ||
                 vf.peakGridCellSkinRatio >= 0.66f
@@ -235,37 +285,31 @@ object OnDeviceContentClassifier {
                 )
                 when {
                     strongSafeContext && !hasSexualizedTextSignal && !hasHighRiskIntimateLabel -> {
-                        // Safe educational/medical/family/sports context overrides raw skin ratio
                         score += 0.0f
                     }
-                    hasSexualizedTextSignal || hasHighRiskIntimateLabel || hasModerateBodyOrDanceLabel -> {
+                    hasCorroboratingSignal -> {
                         score += if (input.strictMode) 0.46f else 0.38f
                         primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
                     }
-                    input.strictMode && extremeExposure && isHighRiskSocialApp -> {
-                        // Very high exposed skin inside Instagram/TikTok/social media viewport with zero safe context -> UNSAFE
-                        score += 0.54f
-                        primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
-                    }
                     input.strictMode && (isHighRiskSocialApp || input.isSponsoredOrRecommended) -> {
-                        // High skin exposure on Instagram/social influencer profile, search grid, or recommendation -> SUSPICIOUS (veil)
-                        score += 0.36f
+                        // Conservative strict concealment only (never classified as explicit solely from skin)
+                        skinOnlyWithoutCorroboration = true
+                        score += 0.34f
                         primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
                     }
                     else -> {
-                        // Balanced mode: skin exposure alone without sexualized cues stays below threshold
-                        score += 0.18f
+                        score += 0.16f
                     }
                 }
             } else if (moderateViewportSkin) {
                 when {
                     strongSafeContext && !hasSexualizedTextSignal && !hasHighRiskIntimateLabel -> Unit
-                    hasSexualizedTextSignal || hasHighRiskIntimateLabel || hasModerateBodyOrDanceLabel -> {
+                    hasCorroboratingSignal -> {
                         matchedSignals.add("skin_moderate:${(vf.mediaViewportSkinRatio * 100).toInt()}%")
                         score += if (input.strictMode) 0.30f else 0.22f
                     }
                     input.strictMode && input.platformKey == "instagram" && vf.peakGridCellSkinRatio >= 0.58f -> {
-                        // Instagram Ultra-Strict: single revealing thumbnail/video in search or profile grid -> SUSPICIOUS
+                        skinOnlyWithoutCorroboration = true
                         matchedSignals.add("ig_grid_exposure:${(vf.peakGridCellSkinRatio * 100).toInt()}%")
                         score += 0.30f
                         primaryCategory = ContentSignalCategory.ADULT_THUMBNAIL_PREVIEW
@@ -275,7 +319,7 @@ object OnDeviceContentClassifier {
         }
 
         // Slight prioritization boost for unrequested recommended/sponsored cards when already flagged
-        if (input.isSponsoredOrRecommended && score >= 0.25f) {
+        if (input.isSponsoredOrRecommended && score >= 0.25f && !skinOnlyWithoutCorroboration) {
             score += if (input.strictMode) 0.12f else 0.06f
         }
 
@@ -288,25 +332,44 @@ object OnDeviceContentClassifier {
         val unsafeThreshold = if (input.strictMode) 0.52f else 0.72f
         val suspiciousThreshold = if (input.strictMode) 0.26f else 0.38f
 
-        val riskLevel = when {
-            finalScore >= unsafeThreshold -> ContentRiskLevel.UNSAFE
-            finalScore >= suspiciousThreshold -> ContentRiskLevel.SUSPICIOUS
-            else -> ContentRiskLevel.SAFE
+        // Skin-only heuristics are capped at SUGGESTIVE / SUSPICIOUS — never escalated to ADULT_OR_SEXUAL
+        val category: ContentCategory
+        val riskLevel: ContentRiskLevel
+        when {
+            finalScore >= unsafeThreshold && !skinOnlyWithoutCorroboration -> {
+                category = ContentCategory.ADULT_OR_SEXUAL
+                riskLevel = ContentRiskLevel.UNSAFE
+            }
+            finalScore >= suspiciousThreshold -> {
+                category = ContentCategory.SUGGESTIVE
+                riskLevel = ContentRiskLevel.SUSPICIOUS
+            }
+            matchedSignals.isNotEmpty() && !strongSafeContext && finalScore >= 0.14f -> {
+                // Weak/ambiguous signal with no clear safe context -> UNKNOWN
+                category = ContentCategory.UNKNOWN
+                riskLevel = ContentRiskLevel.SAFE
+            }
+            else -> {
+                category = ContentCategory.SAFE
+                riskLevel = ContentRiskLevel.SAFE
+            }
         }
 
-        val reason = when (riskLevel) {
-            ContentRiskLevel.SAFE -> "Safe content"
-            ContentRiskLevel.SUSPICIOUS -> "${primaryCategory.displayName} (Suspicious — concealed)"
-            ContentRiskLevel.UNSAFE -> "${primaryCategory.displayName} blocked"
+        val reason = when (category) {
+            ContentCategory.SAFE -> "Safe content"
+            ContentCategory.UNKNOWN -> "Uncertain content signals (unknown — allowed)"
+            ContentCategory.SUGGESTIVE -> "${primaryCategory.displayName} (Suggestive — concealed)"
+            ContentCategory.ADULT_OR_SEXUAL -> "${primaryCategory.displayName} blocked"
         }
 
         return AiClassificationResult(
+            category = category,
             riskLevel = riskLevel,
             confidenceScore = finalScore,
-            primaryCategory = if (riskLevel == ContentRiskLevel.SAFE) {
-                ContentSignalCategory.SAFE_CONTEXT
-            } else {
-                primaryCategory
+            primaryCategory = when (category) {
+                ContentCategory.SAFE -> ContentSignalCategory.SAFE_CONTEXT
+                ContentCategory.UNKNOWN -> ContentSignalCategory.UNKNOWN_UNVERIFIED
+                else -> primaryCategory
             },
             reason = reason,
             matchedSignals = matchedSignals,

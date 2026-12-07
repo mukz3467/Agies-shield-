@@ -24,13 +24,18 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.ManageSearch
 import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.LocalFireDepartment
-import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.SelfImprovement
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Icon
@@ -48,6 +53,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.engine.protection.LayerHealthReport
+import com.example.engine.protection.LayerHealthState
+import com.example.engine.protection.MasterProtectionHeadline
+import com.example.engine.protection.ProtectionStatusManager
+import com.example.engine.protection.RepairAction
 import com.example.ui.components.Aegis3DCard
 import com.example.ui.components.AiSocialContentShieldSection
 import com.example.ui.components.Shield3DCenterpiece
@@ -56,8 +66,10 @@ import com.example.ui.components.Tactile3DButton
 import com.example.ui.components.Tilt3DState
 import com.example.ui.theme.AmberStandby
 import com.example.ui.theme.CeramicBorder
+import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.EmeraldCore
 import com.example.ui.theme.InkBlack
+import com.example.ui.theme.InkCharcoal
 import com.example.ui.theme.PitchBlack
 import com.example.ui.theme.PorcelainSurface
 import com.example.ui.theme.PureWhite
@@ -67,21 +79,43 @@ import com.example.ui.viewmodel.AegisUiState
 fun ShieldDashboardScreen(
     uiState: AegisUiState,
     tilt: Tilt3DState,
-    onOneTapPermanentArm: () -> Unit,
-    onToggleVpn: () -> Unit,
-    onRequestAccessibility: () -> Unit,
-    onRequestDeviceAdmin: () -> Unit,
+    onCentralProtectionClick: () -> Unit,
+    onRepairActionClick: (RepairAction) -> Unit,
+    onRequestProtectionOff96h: () -> Unit,
+    onCancelProtectionOff96h: () -> Unit,
     onOpenUrgeReset: () -> Unit,
-    onOpenUninstallGate: () -> Unit,
-    onToggleStrictSocialAi: (Boolean) -> Unit,
-    onToggleOnDeviceVision: (Boolean) -> Unit,
+    onOpenAdvancedSettings: () -> Unit,
     onOpenPlatformSafetyGuide: () -> Unit,
     onAddBlockedHandle: (String) -> Unit,
     onDeleteBlockedRule: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val permanentLocked = uiState.settings.permanentLockEnabled
-    val allThreeArmed = uiState.activeDefenseLayers == 3
+    val status = uiState.protectionStatus
+    val cooldown = uiState.cooldownEvaluation
+
+    val headerPillLabel = when (status.headline) {
+        MasterProtectionHeadline.TOTAL_PROTECTION_ACTIVE -> "ALL ${status.totalLayerCount}/${status.totalLayerCount} ACTIVE"
+        MasterProtectionHeadline.PROTECTION_NEEDS_ATTENTION -> "ATTENTION"
+        MasterProtectionHeadline.COMPLETE_PROTECTION_SETUP -> "SETUP ${status.activeLayerCount}/${status.totalLayerCount}"
+        MasterProtectionHeadline.READY_TO_PROTECT -> "STANDBY"
+    }
+    val headerPillColor = when (status.headline) {
+        MasterProtectionHeadline.TOTAL_PROTECTION_ACTIVE -> EmeraldCore
+        MasterProtectionHeadline.PROTECTION_NEEDS_ATTENTION -> CrimsonAlert
+        else -> AmberStandby
+    }
+
+    val primaryButtonLabel = when {
+        cooldown.isExpiredReadyToDeactivate -> "DEACTIVATE PROTECTION NOW"
+        else -> status.primaryCtaLabel
+    }
+
+    val primaryButtonIcon = when {
+        cooldown.isExpiredReadyToDeactivate -> Icons.Filled.PowerSettingsNew
+        status.isTotalProtectionActive -> Icons.Filled.VerifiedUser
+        status.headline == MasterProtectionHeadline.PROTECTION_NEEDS_ATTENTION -> Icons.Filled.Build
+        else -> Icons.Filled.Shield
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -105,14 +139,15 @@ fun ShieldDashboardScreen(
                 )
 
                 StatusPill3D(
-                    label = "${uiState.activeDefenseLayers}/3 ARMED",
-                    active = uiState.activeDefenseLayers >= 1,
-                    activeColor = if (allThreeArmed) EmeraldCore else AmberStandby
+                    label = headerPillLabel,
+                    active = status.activeLayerCount >= 1,
+                    activeColor = headerPillColor,
+                    modifier = Modifier.testTag("master_status_pill")
                 )
             }
         }
 
-        // Real-3D Interactive Tilting Shield Hero
+        // Real-3D Interactive Tilting Shield Hero + Exact Master Status Headline
         item {
             Column(
                 modifier = Modifier
@@ -121,73 +156,204 @@ fun ShieldDashboardScreen(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Shield3DCenterpiece(
-                    isVpnActive = uiState.isVpnRunning,
-                    isAccessibilityActive = uiState.isAccessibilityEnabled,
-                    isVaultLocked = uiState.settings.isVaultLocked,
+                    isVpnActive = uiState.isVpnRunning && uiState.isVpnInterfaceEstablished && uiState.isDnsOperational,
+                    isAccessibilityActive = uiState.isAccessibilityConnected,
+                    isVaultLocked = status.isTotalProtectionActive || uiState.settings.totalProtectionEnabled,
                     tilt = tilt,
-                    onTapShield = {
-                        if (!uiState.isFullyIronclad) {
-                            onOneTapPermanentArm()
-                        }
-                    }
+                    onTapShield = onCentralProtectionClick
                 )
 
                 Spacer(Modifier.height(8.dp))
 
                 Text(
-                    text = when {
-                        uiState.isFullyIronclad -> "PERMANENT 100% LOCK ARMED"
-                        permanentLocked -> "FINISH ARMING (${uiState.activeDefenseLayers}/3 LAYERS)"
-                        allThreeArmed -> "ALL 3 LAYERS READY • LOCK NOW"
-                        else -> "TAP BELOW TO LOCK ALL PLATFORMS"
-                    },
-                    style = MaterialTheme.typography.titleLarge,
+                    text = status.headline.titleText,
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black),
                     color = InkBlack,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.testTag("master_headline_text")
+                )
+
+                Spacer(Modifier.height(4.dp))
+
+                Text(
+                    text = when {
+                        cooldown.isExpiredReadyToDeactivate ->
+                            "96-hour wait completed. Tap below to confirm turning off Total Protection."
+                        status.isTotalProtectionActive ->
+                            "DNS Firewall, AI Social Shield, SafeSearch, Reels/Shorts Guard & Anti-Bypass verified."
+                        status.headline == MasterProtectionHeadline.PROTECTION_NEEDS_ATTENTION ->
+                            "${status.failedLayers.size} protection layer(s) need attention — tap below to inspect or repair."
+                        status.layers.any { it.state == LayerHealthState.STARTING } ->
+                            "Starting local DNS Firewall interface — verifying connection..."
+                        status.headline == MasterProtectionHeadline.COMPLETE_PROTECTION_SETUP ->
+                            "${status.missingPermissions.size} permission(s) still needed for full protection."
+                        else ->
+                            "One tap activates DNS Firewall, SafeSearch, AI Social Filter, Feed Guard & System Lock."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkCharcoal,
                     textAlign = TextAlign.Center
                 )
             }
         }
 
-        // Primary 1-Tap Pitch-Black 3D Permanent Lock Button
+        // ONE Central Home Control + Separate 96-Hour Protection Off Countdown
         item {
-            Box(
+            Aegis3DCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 600.dp)
+                    .testTag("central_protection_control_card"),
+                contentPadding = PaddingValues(18.dp)
             ) {
-                when {
-                    !permanentLocked -> {
-                        Tactile3DButton(
-                            text = "1-TAP PERMANENT 100% LOCK",
-                            icon = Icons.Filled.Lock,
-                            onClick = onOneTapPermanentArm,
-                            modifier = Modifier.fillMaxWidth(),
-                            testTagName = "one_tap_permanent_lock_button"
-                        )
-                    }
-                    !allThreeArmed -> {
-                        val nextStepLabel = when {
-                            !uiState.isVpnRunning -> "STEP 1/3: ARM DNS FIREWALL"
-                            !uiState.isAccessibilityEnabled -> "STEP 2/3: ARM SOCIAL GUARD"
-                            else -> "STEP 3/3: ARM ANTI-UNINSTALL"
+                Tactile3DButton(
+                    text = primaryButtonLabel,
+                    icon = primaryButtonIcon,
+                    onClick = onCentralProtectionClick,
+                    modifier = Modifier.fillMaxWidth(),
+                    testTagName = "one_tap_total_protection_button"
+                )
+
+                // Separate 4-Day (96-Hour) Protection Off Countdown UI
+                if (uiState.settings.totalProtectionEnabled || cooldown.isActive || cooldown.isExpiredReadyToDeactivate) {
+                    Spacer(Modifier.height(14.dp))
+
+                    when {
+                        cooldown.isActive -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(PorcelainSurface)
+                                    .border(1.4.dp, PitchBlack, RoundedCornerShape(14.dp))
+                                    .padding(14.dp)
+                                    .testTag("protection_off_cooldown_active_panel"),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Filled.HourglassTop,
+                                        contentDescription = null,
+                                        tint = PitchBlack,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "PROTECTION OFF COUNTDOWN (96 HOURS)",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
+                                        color = InkBlack
+                                    )
+                                }
+
+                                Spacer(Modifier.height(6.dp))
+
+                                Text(
+                                    text = cooldown.formattedRemaining,
+                                    style = MaterialTheme.typography.headlineLarge.copy(fontWeight = FontWeight.Black),
+                                    color = InkBlack,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.testTag("protection_off_countdown_text")
+                                )
+
+                                Spacer(Modifier.height(4.dp))
+
+                                Text(
+                                    text = if (cooldown.wallClockTamperDetected) {
+                                        "Clock jump detected — monotonic timer stays enforced. All protection remains active."
+                                    } else {
+                                        "All protection layers stay active during the 4-day wait. Timer persists across restarts & reboots."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (cooldown.wallClockTamperDetected) CrimsonAlert else InkCharcoal,
+                                    textAlign = TextAlign.Center
+                                )
+
+                                Spacer(Modifier.height(10.dp))
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(PitchBlack)
+                                        .clickable(onClick = onCancelProtectionOff96h)
+                                        .padding(vertical = 11.dp)
+                                        .testTag("cancel_protection_off_cooldown_button"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "KEEP PROTECTED (CANCEL COUNTDOWN)",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
+                                        color = PureWhite
+                                    )
+                                }
+                            }
                         }
-                        Tactile3DButton(
-                            text = nextStepLabel,
-                            icon = Icons.Filled.Shield,
-                            onClick = onOneTapPermanentArm,
-                            modifier = Modifier.fillMaxWidth(),
-                            testTagName = "continue_auto_arm_button"
-                        )
-                    }
-                    else -> {
-                        // Sealed permanently — cannot be turned off or reset
-                        Tactile3DButton(
-                            text = "PERMANENT SHIELD SEALED (NO RESET)",
-                            icon = Icons.Filled.VerifiedUser,
-                            onClick = onOneTapPermanentArm,
-                            modifier = Modifier.fillMaxWidth(),
-                            testTagName = "permanent_lock_sealed_button"
-                        )
+
+                        cooldown.isExpiredReadyToDeactivate -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(PorcelainSurface)
+                                    .border(1.4.dp, EmeraldCore, RoundedCornerShape(14.dp))
+                                    .padding(12.dp)
+                                    .testTag("protection_off_cooldown_expired_panel"),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = "4-DAY COUNTDOWN COMPLETE",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Black),
+                                    color = EmeraldCore
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "Tap DEACTIVATE PROTECTION NOW above to turn protection off, or cancel below to stay protected.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = InkBlack,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = "CANCEL & STAY PROTECTED",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
+                                    color = InkBlack,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .border(1.dp, PitchBlack, CircleShape)
+                                        .clickable(onClick = onCancelProtectionOff96h)
+                                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                                        .testTag("cancel_expired_cooldown_button")
+                                )
+                            }
+                        }
+
+                        else -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(PorcelainSurface)
+                                    .border(1.2.dp, CeramicBorder, RoundedCornerShape(14.dp))
+                                    .clickable(onClick = onRequestProtectionOff96h)
+                                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                                    .testTag("request_protection_off_96h_button"),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.HourglassTop,
+                                    contentDescription = null,
+                                    tint = InkBlack,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "TURN OFF PROTECTION (4-DAY WAIT)",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
+                                    color = InkBlack
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -222,54 +388,44 @@ fun ShieldDashboardScreen(
             }
         }
 
-        // 3-Layer Defense Readiness Card
+        // Unified Protection Status Manager Card (Real Independent Service Verification)
         item {
             Aegis3DCard(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .widthIn(max = 600.dp),
+                    .widthIn(max = 600.dp)
+                    .testTag("unified_protection_status_card"),
                 contentPadding = PaddingValues(18.dp)
             ) {
-                Text(
-                    text = "3-LAYER PERMANENT FORTRESS",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
-                    color = InkBlack
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "LIVE PROTECTION VERIFICATION",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
+                        color = InkBlack
+                    )
+                    Text(
+                        text = "${status.activeLayerCount}/${status.totalLayerCount} VERIFIED",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = if (status.isTotalProtectionActive) EmeraldCore else InkCharcoal
+                    )
+                }
+
                 Spacer(Modifier.height(12.dp))
 
-                DefenseLayerRow(
-                    icon = Icons.Filled.Dns,
-                    title = "1. DNS & Proxy Firewall",
-                    active = uiState.isVpnRunning,
-                    activeLabel = if (permanentLocked) "LOCKED" else "ARMED",
-                    inactiveLabel = "ARM NOW",
-                    onClick = onToggleVpn,
-                    testTagName = "layer_vpn_row"
-                )
-
-                Spacer(Modifier.height(10.dp))
-
-                DefenseLayerRow(
-                    icon = Icons.AutoMirrored.Filled.ManageSearch,
-                    title = "2. Social & Reels Guard",
-                    active = uiState.isAccessibilityEnabled,
-                    activeLabel = if (permanentLocked) "LOCKED" else "ARMED",
-                    inactiveLabel = "ENABLE",
-                    onClick = onRequestAccessibility,
-                    testTagName = "layer_accessibility_row"
-                )
-
-                Spacer(Modifier.height(10.dp))
-
-                DefenseLayerRow(
-                    icon = Icons.Filled.AdminPanelSettings,
-                    title = "3. Anti-Uninstall Guard",
-                    active = uiState.isDeviceAdminActive,
-                    activeLabel = "LOCKED",
-                    inactiveLabel = "ENABLE",
-                    onClick = onRequestDeviceAdmin,
-                    testTagName = "layer_admin_row"
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    status.layers.forEach { report ->
+                        VerifiedLayerRow(
+                            report = report,
+                            onRepairClick = {
+                                report.repairAction?.let(onRepairActionClick)
+                            }
+                        )
+                    }
+                }
             }
         }
 
@@ -277,8 +433,6 @@ fun ShieldDashboardScreen(
         item {
             AiSocialContentShieldSection(
                 uiState = uiState,
-                onToggleStrictSocialAi = onToggleStrictSocialAi,
-                onToggleOnDeviceVision = onToggleOnDeviceVision,
                 onOpenPlatformSafetyGuide = onOpenPlatformSafetyGuide,
                 onAddBlockedHandle = onAddBlockedHandle,
                 onDeleteBlockedRule = onDeleteBlockedRule
@@ -329,20 +483,53 @@ fun ShieldDashboardScreen(
             }
         }
 
-        // Password-Gated Uninstall Button
+        // Advanced Settings & Diagnostics Card
         item {
-            Box(
+            Aegis3DCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 600.dp)
+                    .testTag("open_advanced_settings_button"),
+                onClick = onOpenAdvancedSettings,
+                contentPadding = PaddingValues(16.dp)
             ) {
-                Tactile3DButton(
-                    text = "UNINSTALL",
-                    icon = Icons.Filled.DeleteForever,
-                    onClick = onOpenUninstallGate,
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    testTagName = "open_uninstall_gate_button"
-                )
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(PitchBlack),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Tune,
+                            contentDescription = null,
+                            tint = PureWhite,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Advanced Settings & Diagnostics",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = InkBlack
+                        )
+                        Text(
+                            text = "DNS provider, AI tuning, filter tester & security PIN",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkCharcoal
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = InkBlack
+                    )
+                }
             }
         }
     }
@@ -390,73 +577,144 @@ private fun Telemetry3DCell(
 }
 
 @Composable
-private fun DefenseLayerRow(
-    icon: ImageVector,
-    title: String,
-    active: Boolean,
-    activeLabel: String,
-    inactiveLabel: String,
-    onClick: () -> Unit,
-    testTagName: String
+private fun VerifiedLayerRow(
+    report: LayerHealthReport,
+    onRepairClick: () -> Unit
 ) {
-    Row(
+    val icon = when (report.id) {
+        ProtectionStatusManager.LAYER_DNS_VPN -> Icons.Filled.Dns
+        ProtectionStatusManager.LAYER_ACCESSIBILITY -> Icons.AutoMirrored.Filled.ManageSearch
+        ProtectionStatusManager.LAYER_AI_SOCIAL -> Icons.Filled.AutoAwesome
+        ProtectionStatusManager.LAYER_ANTI_BYPASS_ADMIN -> Icons.Filled.AdminPanelSettings
+        else -> Icons.Filled.BatteryChargingFull
+    }
+
+    val stateDotColor = when (report.state) {
+        LayerHealthState.ACTIVE -> EmeraldCore
+        LayerHealthState.NEEDS_PERMISSION -> AmberStandby
+        LayerHealthState.STARTING -> AmberStandby
+        LayerHealthState.FAILED -> CrimsonAlert
+        LayerHealthState.UNAVAILABLE -> AmberStandby
+    }
+
+    val stateIcon = when (report.state) {
+        LayerHealthState.ACTIVE -> Icons.Filled.CheckCircle
+        LayerHealthState.NEEDS_PERMISSION -> Icons.Filled.WarningAmber
+        LayerHealthState.STARTING -> Icons.Filled.HourglassTop
+        LayerHealthState.FAILED -> Icons.Filled.ErrorOutline
+        LayerHealthState.UNAVAILABLE -> Icons.Filled.WarningAmber
+    }
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag(testTagName)
+            .testTag("layer_status_${report.id}")
             .clip(RoundedCornerShape(14.dp))
             .background(PorcelainSurface)
             .border(
-                width = 1.4.dp,
-                color = if (active) PitchBlack else CeramicBorder,
+                width = 1.3.dp,
+                color = when (report.state) {
+                    LayerHealthState.ACTIVE -> PitchBlack
+                    LayerHealthState.FAILED -> CrimsonAlert
+                    LayerHealthState.NEEDS_PERMISSION,
+                    LayerHealthState.STARTING,
+                    LayerHealthState.UNAVAILABLE -> CeramicBorder
+                },
                 shape = RoundedCornerShape(14.dp)
             )
-            .clickable(onClick = onClick)
-            .padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(42.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(PitchBlack),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = PureWhite,
-                modifier = Modifier.size(21.dp)
+            .then(
+                if (report.state != LayerHealthState.ACTIVE &&
+                    report.state != LayerHealthState.STARTING &&
+                    report.repairAction != null
+                ) {
+                    Modifier.clickable(onClick = onRepairClick)
+                } else {
+                    Modifier
+                }
             )
-        }
-        Spacer(Modifier.width(12.dp))
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleSmall,
-            color = InkBlack,
-            modifier = Modifier.weight(1f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        Spacer(Modifier.width(8.dp))
+            .padding(12.dp)
+    ) {
         Row(
-            modifier = Modifier
-                .clip(CircleShape)
-                .background(PitchBlack)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                imageVector = if (active) Icons.Filled.CheckCircle else Icons.Filled.WarningAmber,
-                contentDescription = null,
-                tint = if (active) EmeraldCore else PureWhite,
-                modifier = Modifier.size(13.dp)
-            )
-            Spacer(Modifier.width(4.dp))
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(PitchBlack),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = PureWhite,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+            Spacer(Modifier.width(10.dp))
             Text(
-                text = if (active) activeLabel else inactiveLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = PureWhite
+                text = report.title,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = InkBlack,
+                modifier = Modifier.weight(1f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
+            Spacer(Modifier.width(8.dp))
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(PitchBlack)
+                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = stateIcon,
+                    contentDescription = null,
+                    tint = stateDotColor,
+                    modifier = Modifier.size(12.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = report.state.displayLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Black),
+                    color = PureWhite
+                )
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = report.detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (report.state == LayerHealthState.FAILED) CrimsonAlert else InkCharcoal,
+                modifier = Modifier.weight(1f)
+            )
+
+            if (report.state != LayerHealthState.ACTIVE &&
+                report.state != LayerHealthState.STARTING &&
+                report.repairAction != null
+            ) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (report.state == LayerHealthState.NEEDS_PERMISSION) "GRANT" else "REPAIR",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Black),
+                    color = PureWhite,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(PitchBlack)
+                        .clickable(onClick = onRepairClick)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .testTag("repair_${report.id}_button")
+                )
+            }
         }
     }
 }
