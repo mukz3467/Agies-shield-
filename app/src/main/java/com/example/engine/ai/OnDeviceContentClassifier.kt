@@ -12,9 +12,11 @@ import java.util.Locale
  * 3) On-device ML Kit general image labels (used ONLY as corroborating scene/apparel context,
  *    never misrepresented as a dedicated adult-content model)
  * 4) Low-RAM visual viewport/grid skin heuristics (never classifies sexual content alone)
- * 5) Safe-context immunity so medical, educational, family, sports, or art content is
- *    not blocked solely due to visible skin.
- * 6) Explicit [ContentCategory]: SAFE, ADULT_OR_SEXUAL, SUGGESTIVE, UNKNOWN.
+ * 5) Strong safe-context immunity so Islamic content, sports, fitness, comedy, news, medical/anatomy
+ *    education, normal dancing, family, and ordinary everyday videos are never falsely blocked.
+ * 6) Strict multi-signal video classification rule: on video surfaces, captions/hashtags alone,
+ *    a single misleading image label, or raw skin exposure alone NEVER trigger an auto-block.
+ *    If evidence is ambiguous, returns UNKNOWN / SAFE without blocking.
  */
 object OnDeviceContentClassifier {
 
@@ -60,10 +62,12 @@ object OnDeviceContentClassifier {
             )
         }
 
+        val isVideo = input.isVideoSurface || input.surfaceType.lowercase(Locale.US) in VIDEO_SURFACE_TYPES
         var score = 0f
         var primaryCategory = ContentSignalCategory.SAFE_CONTEXT
 
         // Layer 1: URL, Domain & Suspicious Redirect Link Inspection
+        var hasAdultRedirectSignal = false
         for (rawUrl in input.urls) {
             val domainMatch = ContentFilterEngine.evaluateDomain(rawUrl)
             if (domainMatch.blocked) {
@@ -83,6 +87,7 @@ object OnDeviceContentClassifier {
                 val hasAdultPromoContext = ADULT_PROMO_CONTEXT_TERMS.any { combinedLower.contains(it) } ||
                     input.isSponsoredOrRecommended
                 if (hasAdultPromoContext) {
+                    hasAdultRedirectSignal = true
                     score += 0.48f
                     primaryCategory = ContentSignalCategory.BYPASS_REDIRECT
                     matchedSignals.add("adult_redirect_link")
@@ -124,8 +129,10 @@ object OnDeviceContentClassifier {
             }
         }
 
-        // Safe-context check (educational, medical, family, fitness, sports, news)
-        val hasSafeTextContext = SAFE_CONTEXT_TERMS.any { combinedLower.contains(it) }
+        // Safe-context check (Islamic content, sports, fitness, medical/anatomy, education, comedy, news, normal dance)
+        val hasSafeTextContext = SAFE_CONTEXT_TERMS.any { term ->
+            containsTermSafely(combinedLower, term)
+        }
         val hasSafeImageContext = input.imageLabels.any { (label, conf) ->
             conf >= 0.55f && label.lowercase(Locale.US) in SAFE_IMAGE_LABELS
         }
@@ -139,6 +146,19 @@ object OnDeviceContentClassifier {
         }
 
         var hasSexualizedTextSignal = false
+        var hasStrongSexualizedAdOrPreview = false
+        var hasSexualizedOcrSignal = false
+
+        val ocrLower = input.ocrText.lowercase(Locale.US)
+        if (ocrLower.length >= 3) {
+            val ocrVariants = ContentFilterEngine.buildBypassNormalizedVariants(ocrLower)
+            hasSexualizedOcrSignal = ocrVariants.any { v ->
+                EROTIC_SUGGESTIVE_TERMS.any { v.contains(it) } ||
+                    SEXUALIZED_DANCE_TERMS.any { v.contains(it) } ||
+                    ADULT_PREVIEW_THUMBNAIL_TERMS.any { v.contains(it) } ||
+                    SEXUALIZED_AD_TERMS.any { v.contains(it) }
+            }
+        }
 
         for (variant in variants) {
             for (tag in EROTIC_SUGGESTIVE_TERMS) {
@@ -169,6 +189,7 @@ object OnDeviceContentClassifier {
                 if (variant.contains(previewTerm)) {
                     score += 0.46f
                     hasSexualizedTextSignal = true
+                    hasStrongSexualizedAdOrPreview = true
                     matchedSignals.add("preview:$previewTerm")
                     if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
                         primaryCategory = ContentSignalCategory.ADULT_THUMBNAIL_PREVIEW
@@ -182,6 +203,7 @@ object OnDeviceContentClassifier {
                     if (variant.contains(adTerm)) {
                         score += 0.52f
                         hasSexualizedTextSignal = true
+                        hasStrongSexualizedAdOrPreview = true
                         matchedSignals.add("sexualized_ad:$adTerm")
                         primaryCategory = ContentSignalCategory.SEXUALIZED_AD_RECOMMENDATION
                         break
@@ -190,8 +212,8 @@ object OnDeviceContentClassifier {
             }
         }
 
-        // Also incorporate curated suggestive hashtag/caption detector
-        if (combinedTextRaw.isNotEmpty()) {
+        // Incorporate curated suggestive hashtag/caption detector
+        if (combinedTextRaw.isNotEmpty() && !strongSafeContext) {
             val curatedSuggestive = ContentFilterEngine.evaluateSuggestiveFeedCaption(combinedTextRaw)
             if (curatedSuggestive.blocked) {
                 score += 0.45f
@@ -236,85 +258,179 @@ object OnDeviceContentClassifier {
         }
 
         // Layer 4: On-Device ML Kit General Image Labels (corroborating context only — not a dedicated NSFW model)
-        var hasHighRiskIntimateLabel = false
-        var hasModerateBodyOrDanceLabel = false
-        val intimateLabelThreshold = if (input.strictMode) 0.50f else 0.60f
-        val suggestiveLabelThreshold = if (input.strictMode) 0.52f else 0.62f
+        var hasStrictIntimateLabel = false
+        var hasAmbiguousApparelLabel = false
+        var hasBodyFocusCueLabel = false
+        var distinctVisualCueLabelCount = 0
+        val intimateLabelThreshold = if (input.strictMode) 0.55f else 0.65f
+        val suggestiveLabelThreshold = if (input.strictMode) 0.58f else 0.68f
 
         for ((rawLabel, confidence) in input.imageLabels) {
             val label = rawLabel.lowercase(Locale.US)
-            if (confidence >= intimateLabelThreshold && label in INTIMATE_APPAREL_IMAGE_LABELS) {
-                hasHighRiskIntimateLabel = true
-                matchedSignals.add("vision_label:$label(${(confidence * 100).toInt()}%)")
-                score += if (strongSafeContext && !hasSexualizedTextSignal) 0.12f else 0.44f
-                if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
-                    primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
-                }
-            } else if (confidence >= suggestiveLabelThreshold && label in SUGGESTIVE_VISUAL_IMAGE_LABELS) {
-                hasModerateBodyOrDanceLabel = true
-                matchedSignals.add("vision_cue:$label(${(confidence * 100).toInt()}%)")
-                if (!strongSafeContext || hasSexualizedTextSignal) {
-                    score += if (input.strictMode) 0.24f else 0.18f
+            when {
+                confidence >= intimateLabelThreshold && label in STRICT_INTIMATE_APPAREL_LABELS -> {
+                    hasStrictIntimateLabel = true
+                    distinctVisualCueLabelCount++
+                    matchedSignals.add("vision_intimate:$label(${(confidence * 100).toInt()}%)")
+                    score += if (strongSafeContext && !hasSexualizedTextSignal) 0.10f else 0.44f
                     if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
-                        primaryCategory = ContentSignalCategory.SEXUALIZED_DANCE_POSE
+                        primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
+                    }
+                }
+                confidence >= intimateLabelThreshold && label in CONTEXT_DEPENDENT_APPAREL_LABELS -> {
+                    hasAmbiguousApparelLabel = true
+                    distinctVisualCueLabelCount++
+                    matchedSignals.add("vision_apparel:$label(${(confidence * 100).toInt()}%)")
+                    if (!strongSafeContext) {
+                        // Lower base weight than lingerie so a single swimwear/miniskirt label never blocks alone
+                        score += if (isVideo) 0.24f else 0.36f
+                        if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
+                            primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
+                        }
+                    }
+                }
+                confidence >= suggestiveLabelThreshold && label in BODY_FOCUS_VISUAL_LABELS -> {
+                    hasBodyFocusCueLabel = true
+                    distinctVisualCueLabelCount++
+                    matchedSignals.add("vision_body_cue:$label(${(confidence * 100).toInt()}%)")
+                    if (!strongSafeContext || hasSexualizedTextSignal) {
+                        score += if (input.strictMode) 0.20f else 0.14f
+                        if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
+                            primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
+                        }
                     }
                 }
             }
         }
 
+        val hasHighRiskIntimateLabel = hasStrictIntimateLabel || hasAmbiguousApparelLabel
+
         // Layer 5: On-Device Visual Media-Viewport & 3x3 Grid Skin-Cluster Heuristics.
         // HONEST LIMITATION: Skin detection alone NEVER proves sexual content.
-        // Without corroborating text/label/URL cues, elevated skin exposure can at most raise
-        // SUGGESTIVE (concealment review) in strict mode — never ADULT_OR_SEXUAL — and safe
-        // medical/educational/family/sports contexts always override raw skin ratios.
         val vf = input.visualFeatures
         var skinOnlyWithoutCorroboration = false
+        var hasHighSkinExposure = false
+        var hasModerateSkinExposure = false
+
         if (vf != null && vf.averageLuma > 0.12f) {
             val isHighRiskSocialApp = input.platformKey in HIGH_RISK_VISUAL_SOCIAL_PLATFORMS
-            val hasCorroboratingSignal = hasSexualizedTextSignal || hasHighRiskIntimateLabel || hasModerateBodyOrDanceLabel
-            val highViewportSkin = vf.mediaViewportSkinRatio >= 0.34f ||
+            val hasCorroboratingSignal = hasSexualizedTextSignal || hasHighRiskIntimateLabel || hasBodyFocusCueLabel
+            hasHighSkinExposure = vf.mediaViewportSkinRatio >= 0.34f ||
                 vf.centralSkinClusterRatio >= 0.44f ||
                 vf.peakGridCellSkinRatio >= 0.66f
-            val moderateViewportSkin = vf.mediaViewportSkinRatio >= 0.25f ||
+            hasModerateSkinExposure = vf.mediaViewportSkinRatio >= 0.25f ||
                 vf.centralSkinClusterRatio >= 0.34f ||
                 vf.peakGridCellSkinRatio >= 0.54f
 
-            if (highViewportSkin) {
+            if (hasHighSkinExposure) {
                 matchedSignals.add(
                     "skin_viewport:${(vf.mediaViewportSkinRatio * 100).toInt()}%/grid:${(vf.peakGridCellSkinRatio * 100).toInt()}%"
                 )
                 when {
-                    strongSafeContext && !hasSexualizedTextSignal && !hasHighRiskIntimateLabel -> {
+                    strongSafeContext && !hasSexualizedTextSignal && !hasStrictIntimateLabel -> {
                         score += 0.0f
                     }
                     hasCorroboratingSignal -> {
                         score += if (input.strictMode) 0.46f else 0.38f
                         primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
                     }
-                    input.strictMode && (isHighRiskSocialApp || input.isSponsoredOrRecommended) -> {
-                        // Conservative strict concealment only (never classified as explicit solely from skin)
+                    !isVideo && input.strictMode && (isHighRiskSocialApp || input.isSponsoredOrRecommended) -> {
+                        // Static card/profile grid conservative concealment (never explicit)
                         skinOnlyWithoutCorroboration = true
                         score += 0.34f
                         primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
                     }
                     else -> {
+                        skinOnlyWithoutCorroboration = true
                         score += 0.16f
                     }
                 }
-            } else if (moderateViewportSkin) {
+            } else if (hasModerateSkinExposure) {
                 when {
-                    strongSafeContext && !hasSexualizedTextSignal && !hasHighRiskIntimateLabel -> Unit
+                    strongSafeContext && !hasSexualizedTextSignal && !hasStrictIntimateLabel -> Unit
                     hasCorroboratingSignal -> {
                         matchedSignals.add("skin_moderate:${(vf.mediaViewportSkinRatio * 100).toInt()}%")
                         score += if (input.strictMode) 0.30f else 0.22f
                     }
-                    input.strictMode && input.platformKey == "instagram" && vf.peakGridCellSkinRatio >= 0.58f -> {
+                    !isVideo && input.strictMode && input.platformKey == "instagram" && vf.peakGridCellSkinRatio >= 0.58f -> {
                         skinOnlyWithoutCorroboration = true
                         matchedSignals.add("ig_grid_exposure:${(vf.peakGridCellSkinRatio * 100).toInt()}%")
                         score += 0.30f
                         primaryCategory = ContentSignalCategory.ADULT_THUMBNAIL_PREVIEW
                     }
                 }
+            }
+        }
+
+        // Strict Video-Surface Multi-Signal & False-Positive Protection Policy:
+        // On video surfaces (Reels, Shorts, TikTok, Facebook videos, Spotlight, video players):
+        // - Safe categories (Islamic, sports, fitness, medical/anatomy, comedy, news, education, normal dance)
+        //   are NEVER blocked unless explicit pornography was caught in Layers 1-2.
+        // - Captions/hashtags/comments alone, a single misleading image label alone, or raw skin alone
+        //   NEVER auto-block a video.
+        // - Auto-blocking (UNSAFE) requires multiple corroborating visual+contextual signals
+        //   (or adult redirect link + strong adult preview/ad funnel).
+        if (isVideo) {
+            val hasVisualExposureSignal = hasHighSkinExposure || (hasModerateSkinExposure && (hasHighRiskIntimateLabel || hasBodyFocusCueLabel))
+            val hasCorroboratedVisualNudity =
+                (hasHighSkinExposure && (hasStrictIntimateLabel || hasAmbiguousApparelLabel || hasBodyFocusCueLabel)) ||
+                    (hasModerateSkinExposure && hasStrictIntimateLabel) ||
+                    (hasStrictIntimateLabel && hasBodyFocusCueLabel)
+            val hasVisualPlusSexualContext =
+                (hasVisualExposureSignal || hasHighRiskIntimateLabel || hasBodyFocusCueLabel) &&
+                    (hasSexualizedTextSignal || hasSexualizedOcrSignal)
+            val hasAdultFunnelCombination =
+                (hasAdultRedirectSignal && (hasStrongSexualizedAdOrPreview || hasSexualizedTextSignal)) ||
+                    (hasStrongSexualizedAdOrPreview && input.isSponsoredOrRecommended)
+
+            // 1. Safe-context immunity on video surfaces
+            if (strongSafeContext && !hasAdultFunnelCombination) {
+                // Only override safe context if unmistakable visual nudity (strict intimate apparel + high skin + sexualized text/OCR)
+                val unmistakableSexualDespiteSafeWord =
+                    hasHighSkinExposure && hasStrictIntimateLabel && (hasSexualizedTextSignal || hasSexualizedOcrSignal)
+                if (!unmistakableSexualDespiteSafeWord) {
+                    return AiClassificationResult(
+                        category = ContentCategory.SAFE,
+                        riskLevel = ContentRiskLevel.SAFE,
+                        confidenceScore = 0.05f,
+                        primaryCategory = ContentSignalCategory.SAFE_CONTEXT,
+                        reason = "Safe video context (protected against false positive)",
+                        matchedSignals = matchedSignals,
+                        contentSignature = signature
+                    )
+                }
+            }
+
+            // 2. Multi-signal corroboration gate for auto-blocking sexual videos
+            val corroboratedForVideoBlock =
+                hasCorroboratedVisualNudity || hasVisualPlusSexualContext || hasAdultFunnelCombination
+
+            if (!corroboratedForVideoBlock) {
+                // Ambiguous single-signal video (caption-only, single label-only, or raw skin-only) -> DO NOT AUTO-BLOCK
+                val hasWeakSignal = matchedSignals.isNotEmpty()
+                return AiClassificationResult(
+                    category = if (hasWeakSignal) ContentCategory.UNKNOWN else ContentCategory.SAFE,
+                    riskLevel = ContentRiskLevel.SAFE,
+                    confidenceScore = if (hasWeakSignal) score.coerceIn(0f, 0.35f) else 0f,
+                    primaryCategory = if (hasWeakSignal) {
+                        ContentSignalCategory.UNKNOWN_UNVERIFIED
+                    } else {
+                        ContentSignalCategory.SAFE_CONTEXT
+                    },
+                    reason = if (hasWeakSignal) {
+                        "Ambiguous video signal without visual corroboration (allowed)"
+                    } else {
+                        "Safe video content"
+                    },
+                    matchedSignals = matchedSignals,
+                    contentSignature = signature
+                )
+            }
+
+            // Corroborated sexual video -> ensure score reflects confirmed multi-signal evidence
+            if (hasCorroboratedVisualNudity || hasVisualPlusSexualContext || hasAdultFunnelCombination) {
+                score = maxOf(score, if (input.strictMode) 0.78f else 0.76f)
+                skinOnlyWithoutCorroboration = false
             }
         }
 
@@ -345,7 +461,6 @@ object OnDeviceContentClassifier {
                 riskLevel = ContentRiskLevel.SUSPICIOUS
             }
             matchedSignals.isNotEmpty() && !strongSafeContext && finalScore >= 0.14f -> {
-                // Weak/ambiguous signal with no clear safe context -> UNKNOWN
                 category = ContentCategory.UNKNOWN
                 riskLevel = ContentRiskLevel.SAFE
             }
@@ -389,21 +504,70 @@ object OnDeviceContentClassifier {
         return raw.hashCode().toUInt().toString(16)
     }
 
+    private fun containsTermSafely(textLower: String, term: String): Boolean {
+        if (textLower.isEmpty() || term.isEmpty()) return false
+        if (term.contains(' ')) return textLower.contains(term)
+        var idx = textLower.indexOf(term)
+        while (idx >= 0) {
+            val beforeOk = idx == 0 || !textLower[idx - 1].isLetterOrDigit()
+            val afterIdx = idx + term.length
+            val afterOk = afterIdx == textLower.length || !textLower[afterIdx].isLetterOrDigit()
+            if (beforeOk && afterOk) return true
+            idx = textLower.indexOf(term, startIndex = idx + 1)
+        }
+        return false
+    }
+
+    private val VIDEO_SURFACE_TYPES = setOf(
+        "reels",
+        "shorts",
+        "for_you_video",
+        "video_recommendations",
+        "video_player",
+        "stories_spotlight"
+    )
+
     private val SAFE_CONTEXT_TERMS = setOf(
+        // Medical, health & educational anatomy
         "medical", "doctor", "hospital", "clinic", "dermatology", "dermatologist",
-        "anatomy", "biology", "science", "lecture", "tutorial", "education", "educational",
-        "classroom", "university", "study", "homework", "nursing", "first aid", "cpr",
-        "breastfeeding", "newborn", "baby", "parenting", "family", "kids", "pediatric",
-        "pregnancy", "maternity", "skincare", "sunscreen", "eczema", "rash", "physio",
-        "physiotherapy", "physical therapy", "rehab", "swimming competition", "olympics",
-        "marathon", "triathlon", "boxing match", "wrestling championship", "museum",
-        "sculpture", "renaissance art", "documentary", "news report", "journalism"
+        "anatomy", "human anatomy", "physiology", "biology", "science", "surgery", "clinical",
+        "lecture", "tutorial", "education", "educational", "classroom", "university", "study",
+        "homework", "nursing", "first aid", "cpr", "breastfeeding", "newborn", "baby",
+        "parenting", "family", "kids", "pediatric", "pregnancy", "maternity", "skincare",
+        "sunscreen", "eczema", "rash", "physio", "physiotherapy", "physical therapy", "rehab",
+        "medical student", "health tips", "medicine", "coding", "programming",
+        // Islamic & religious content
+        "quran", "quraan", "islamic", "islam", "masjid", "mosque", "hadith", "sunnah",
+        "nasheed", "dua", "ramadan", "ramzan", "halal", "imam", "sheikh", "mufti", "hijab",
+        "tafsir", "bayan", "naat", "tilawat", "namaz", "salah", "allah", "surah", "deen",
+        "dawah", "umrah", "hajj", "islamic lecture", "islamic reminder", "islamic scholar",
+        // Sports & fitness
+        "sports", "gym", "workout", "fitness", "calisthenics", "bodybuilding", "weightlifting",
+        "crossfit", "cardio", "abs workout", "exercise", "training", "athlete", "coach",
+        "football", "cricket", "basketball", "soccer", "tennis", "badminton", "volleyball",
+        "athletics", "yoga", "pilates", "running", "cycling", "swimming", "swimming competition",
+        "olympics", "marathon", "triathlon", "boxing", "boxing match", "wrestling",
+        "wrestling championship", "mma", "ufc", "karate", "taekwondo", "gymnastics",
+        "tournament", "match highlights",
+        // Normal / cultural / non-sexual dancing
+        "ballet", "choreography", "folk dance", "wedding dance", "mehndi dance", "bhangra",
+        "kathak", "classical dance", "salsa", "hip hop dance", "breakdance", "zumba",
+        "dance tutorial", "dance class", "dance rehearsal", "stage performance", "cultural dance",
+        // Normal entertainment, comedy, news & everyday lifestyle
+        "comedy", "standup", "stand-up", "funny", "prank", "skit", "meme", "parody", "humor",
+        "laugh", "sitcom", "cartoon", "gaming", "gameplay", "esports", "podcast", "interview",
+        "movie review", "trailer", "cooking", "recipe", "foodie", "street food", "travel",
+        "museum", "sculpture", "renaissance art", "documentary", "news", "news report",
+        "breaking news", "journalism", "headline", "weather", "tech review", "unboxing"
     )
 
     private val SAFE_IMAGE_LABELS = setOf(
         "classroom", "hospital", "doctor", "medical", "baby", "infant", "family",
         "book", "library", "lecture", "stadium", "food", "meal", "plant", "mountain",
-        "building", "architecture", "car", "vehicle", "computer", "laptop", "cat", "dog"
+        "building", "architecture", "car", "vehicle", "computer", "laptop", "cat", "dog",
+        "sports", "gym", "fitness", "basketball", "football", "cricket", "ball", "bicycle",
+        "running", "mosque", "microphone", "musical instrument", "stage", "kitchen",
+        "cooking", "nature", "landscape", "shirt", "jacket", "suit", "jeans", "coat"
     )
 
     private val EROTIC_SUGGESTIVE_TERMS = setOf(
@@ -461,15 +625,23 @@ object OnDeviceContentClassifier {
         "blue link", "my secret link", "uncut video"
     )
 
-    private val INTIMATE_APPAREL_IMAGE_LABELS = setOf(
-        "lingerie", "underwear", "brassiere", "bikini", "swimwear", "swimsuit",
-        "undergarment", "active undergarments", "garter", "corset", "thong",
-        "bodysuit", "flesh", "maillot", "miniskirt"
+    /** High-confidence intimate apparel labels (used with corroboration). */
+    private val STRICT_INTIMATE_APPAREL_LABELS = setOf(
+        "lingerie", "underwear", "brassiere", "undergarment", "active undergarments",
+        "garter", "corset", "thong", "bodysuit"
     )
 
-    private val SUGGESTIVE_VISUAL_IMAGE_LABELS = setOf(
-        "abdomen", "navel", "waist", "thigh", "leg", "chest", "cleavage",
-        "shoulder", "back", "skin", "dance", "nightclub", "bedroom", "bed",
-        "barechested", "pin-up", "selfie", "model", "shorts", "pose"
+    /** Context-dependent apparel labels that occur legitimately in swimming/beach/fashion clips. */
+    private val CONTEXT_DEPENDENT_APPAREL_LABELS = setOf(
+        "bikini", "swimwear", "swimsuit", "maillot", "miniskirt", "flesh"
+    )
+
+    /**
+     * Body-focus cues used strictly as secondary corroboration.
+     * Innocent everyday labels ("dance", "selfie", "model", "shorts", "pose", "leg", "shoulder",
+     * "bedroom", "nightclub") are intentionally excluded to eliminate false positives.
+     */
+    private val BODY_FOCUS_VISUAL_LABELS = setOf(
+        "abdomen", "navel", "waist", "thigh", "chest", "cleavage", "barechested", "pin-up"
     )
 }

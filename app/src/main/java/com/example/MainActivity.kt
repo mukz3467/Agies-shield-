@@ -65,7 +65,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.data.local.RuleTypes
 import com.example.engine.protection.PermissionStep
 import com.example.service.AegisAccessibilityService
 import com.example.service.SystemGuardChecker
@@ -288,9 +287,7 @@ fun AegisShieldApp(
                     onCancelProtectionOff96h = { viewModel.cancelProtectionOff96h() },
                     onOpenUrgeReset = { showUrgeReset = true },
                     onOpenAdvancedSettings = { showAdvancedSettings = true },
-                    onOpenPlatformSafetyGuide = { showPlatformSafetyGuide = true },
-                    onAddBlockedHandle = { handle -> viewModel.addCustomRule(handle, RuleTypes.KEYWORD) },
-                    onDeleteBlockedRule = { id -> viewModel.deleteCustomRule(id) }
+                    onOpenPlatformSafetyGuide = { showPlatformSafetyGuide = true }
                 )
             }
 

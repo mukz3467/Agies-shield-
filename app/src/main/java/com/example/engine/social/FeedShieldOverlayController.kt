@@ -17,8 +17,13 @@ import android.widget.TextView
 
 /**
  * Permitted Accessibility Overlay controller (`TYPE_ACCESSIBILITY_OVERLAY`) used by
- * [com.example.service.AegisAccessibilityService] to conceal/blur [com.example.engine.ai.ContentRiskLevel.SUSPICIOUS]
- * social media recommendations without requiring `SYSTEM_ALERT_WINDOW` permission.
+ * [com.example.service.AegisAccessibilityService] to:
+ * 1) Conceal/blur [com.example.engine.ai.ContentRiskLevel.SUSPICIOUS] cards pending review.
+ * 2) Automatically conceal detected sexual videos as a fallback when skipping is unavailable
+ *    or cancelled on a platform surface.
+ * 3) Display brief non-interactive confirmation banners after verified skips.
+ *
+ * Uses `TYPE_ACCESSIBILITY_OVERLAY` without requiring `SYSTEM_ALERT_WINDOW` permission.
  */
 class FeedShieldOverlayController(private val serviceContext: Context) {
 
@@ -30,12 +35,156 @@ class FeedShieldOverlayController(private val serviceContext: Context) {
     private var activeSignature: String? = null
 
     @Volatile
-    private var suspiciousOverlayVisible: Boolean = false
+    private var blockingOverlayVisible: Boolean = false
 
-    fun isSuspiciousOverlayVisible(): Boolean = suspiciousOverlayVisible
+    fun isSuspiciousOverlayVisible(): Boolean = blockingOverlayVisible
+
+    fun isBlockingOverlayVisible(): Boolean = blockingOverlayVisible
 
     private val autoDismissBannerRunnable = Runnable {
         removeBlockedBannerInternal()
+    }
+
+    /**
+     * Fallback concealment overlay when automatic skipping of a detected sexual video fails
+     * or is unavailable on the current platform surface. Returns `true` if attached cleanly
+     * (when invoked on the main thread) or scheduled safely.
+     */
+    fun showBlockedVideoConcealOverlay(
+        platformName: String,
+        reason: String,
+        signature: String,
+        onExitVideo: () -> Unit
+    ): Boolean {
+        val showBlock: () -> Boolean = {
+            if (suspiciousOverlayView != null && activeSignature == signature) {
+                true
+            } else {
+                removeSuspiciousOverlayInternal()
+                activeSignature = signature
+
+                val root = LinearLayout(serviceContext).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    setBackgroundColor(Color.argb(250, 10, 10, 12))
+                    val pad = dp(24)
+                    setPadding(pad, pad, pad, pad)
+                    isClickable = true
+                    isFocusable = true
+                }
+
+                val card = LinearLayout(serviceContext).apply {
+                    orientation = LinearLayout.VERTICAL
+                    val cardPad = dp(22)
+                    setPadding(cardPad, cardPad, cardPad, cardPad)
+                    background = GradientDrawable().apply {
+                        setColor(Color.WHITE)
+                        cornerRadius = dp(22).toFloat()
+                        setStroke(dp(2), Color.BLACK)
+                    }
+                }
+
+                val badge = TextView(serviceContext).apply {
+                    text = "AEGIS SHIELD • VIDEO CONCEALED"
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    val hPad = dp(12)
+                    val vPad = dp(6)
+                    setPadding(hPad, vPad, hPad, vPad)
+                    background = GradientDrawable().apply {
+                        setColor(Color.BLACK)
+                        cornerRadius = dp(10).toFloat()
+                    }
+                }
+
+                val title = TextView(serviceContext).apply {
+                    text = "INAPPROPRIATE VIDEO BLOCKED ON ${platformName.uppercase()}"
+                    setTextColor(Color.BLACK)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(14) }
+                }
+
+                val subtitle = TextView(serviceContext).apply {
+                    text = "$reason\n\nAutomatic skip was unavailable on this screen, so Aegis Shield concealed the video."
+                    setTextColor(Color.rgb(42, 42, 48))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(8) }
+                }
+
+                val exitButton = Button(serviceContext).apply {
+                    text = "EXIT VIDEO"
+                    contentDescription = "Exit blocked video safely"
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    isAllCaps = true
+                    minHeight = dp(50)
+                    background = GradientDrawable().apply {
+                        setColor(Color.BLACK)
+                        cornerRadius = dp(14).toFloat()
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(18) }
+                    setOnClickListener {
+                        removeSuspiciousOverlayInternal()
+                        onExitVideo()
+                    }
+                }
+
+                card.addView(badge)
+                card.addView(title)
+                card.addView(subtitle)
+                card.addView(exitButton)
+
+                root.addView(
+                    card,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                )
+
+                val layoutParams = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.CENTER
+                }
+
+                runCatching {
+                    windowManager.addView(root, layoutParams)
+                    suspiciousOverlayView = root
+                    blockingOverlayVisible = true
+                    true
+                }.getOrElse {
+                    suspiciousOverlayView = null
+                    activeSignature = null
+                    blockingOverlayVisible = false
+                    false
+                }
+            }
+        }
+
+        return if (Looper.myLooper() == Looper.getMainLooper()) {
+            showBlock()
+        } else {
+            blockingOverlayVisible = true
+            mainHandler.post { showBlock() }
+        }
     }
 
     /**
@@ -50,7 +199,7 @@ class FeedShieldOverlayController(private val serviceContext: Context) {
         onSkipCard: () -> Unit,
         onDismiss: () -> Unit
     ) {
-        suspiciousOverlayVisible = true
+        blockingOverlayVisible = true
         mainHandler.post {
             if (suspiciousOverlayView != null && activeSignature == signature) {
                 return@post
@@ -189,18 +338,18 @@ class FeedShieldOverlayController(private val serviceContext: Context) {
             runCatching {
                 windowManager.addView(root, layoutParams)
                 suspiciousOverlayView = root
-                suspiciousOverlayVisible = true
+                blockingOverlayVisible = true
             }.onFailure {
                 suspiciousOverlayView = null
                 activeSignature = null
-                suspiciousOverlayVisible = false
+                blockingOverlayVisible = false
             }
         }
     }
 
     /**
-     * Shows a brief, non-interactive confirmation pill at the top of the screen when
-     * an [com.example.engine.ai.ContentRiskLevel.UNSAFE] card or video is auto-skipped.
+     * Shows a brief, non-interactive confirmation pill at the top of the screen after
+     * a verified skip or exit of an inappropriate card or video.
      */
     fun showBriefBlockedBanner(platformName: String, reason: String) {
         mainHandler.post {
@@ -219,7 +368,7 @@ class FeedShieldOverlayController(private val serviceContext: Context) {
             }
 
             val label = TextView(serviceContext).apply {
-                text = "AEGIS AI SHIELD • BLOCKED ON ${platformName.uppercase()}"
+                text = "AEGIS SHIELD • SKIPPED ON ${platformName.uppercase()}"
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -264,7 +413,7 @@ class FeedShieldOverlayController(private val serviceContext: Context) {
     }
 
     fun hideAll() {
-        suspiciousOverlayVisible = false
+        blockingOverlayVisible = false
         mainHandler.post {
             removeSuspiciousOverlayInternal()
             removeBlockedBannerInternal()
@@ -277,7 +426,7 @@ class FeedShieldOverlayController(private val serviceContext: Context) {
         }
         suspiciousOverlayView = null
         activeSignature = null
-        suspiciousOverlayVisible = false
+        blockingOverlayVisible = false
     }
 
     private fun removeBlockedBannerInternal() {

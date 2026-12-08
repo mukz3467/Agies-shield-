@@ -24,28 +24,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.PersonOff
-import androidx.compose.material.icons.filled.Policy
-import androidx.compose.material.icons.filled.RemoveRedEye
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,7 +49,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.data.local.BlockEventEntity
-import com.example.data.local.RuleTypes
 import com.example.data.local.ShieldLayers
 import com.example.engine.social.PlatformSafetySettingItem
 import com.example.engine.social.PlatformSafetySettingsGuide
@@ -79,15 +68,10 @@ import com.example.ui.viewmodel.AegisUiState
 fun AiSocialContentShieldSection(
     uiState: AegisUiState,
     onOpenPlatformSafetyGuide: () -> Unit,
-    onAddBlockedHandle: (String) -> Unit,
-    onDeleteBlockedRule: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val isActive = uiState.isAiSocialShieldActive
     val strictMode = uiState.settings.strictSocialAiMode
-    val visionEnabled = uiState.settings.onDeviceVisualSamplingEnabled
-    var handleInput by remember { mutableStateOf("") }
-    val blockedKeywords = uiState.customRules.filter { it.type == RuleTypes.KEYWORD }
 
     Aegis3DCard(
         modifier = modifier
@@ -211,38 +195,6 @@ fun AiSocialContentShieldSection(
 
         Spacer(Modifier.height(12.dp))
 
-        // Auto-configured mode readout (toggles live in Advanced Settings)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(PorcelainSurface)
-                .border(1.dp, CeramicBorder, RoundedCornerShape(12.dp))
-                .padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = if (strictMode) Icons.Filled.Policy else Icons.Filled.RemoveRedEye,
-                contentDescription = null,
-                tint = PitchBlack,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = buildString {
-                    append(if (strictMode) "Strict AI Filter: ON" else "Balanced AI Filter")
-                    append(" • ")
-                    append(if (visionEnabled) "On-Device Vision & OCR: ON" else "Vision Sampling: OFF")
-                },
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                color = InkBlack,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-
-        Spacer(Modifier.height(12.dp))
-
         // Official Platform Sensitive-Content Settings Button
         Tactile3DButton(
             text = "OFFICIAL PLATFORM SAFE-SETTINGS",
@@ -251,128 +203,6 @@ fun AiSocialContentShieldSection(
             modifier = Modifier.fillMaxWidth(),
             testTagName = "open_platform_safety_guide_button"
         )
-
-        Spacer(Modifier.height(16.dp))
-
-        // Block Specific Influencer / Account / Keyword across Instagram & all social apps
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(
-                imageVector = Icons.Filled.PersonOff,
-                contentDescription = null,
-                tint = PitchBlack,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "BLOCK INFLUENCER / ACCOUNT / KEYWORD",
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
-                color = InkBlack
-            )
-        }
-
-        Spacer(Modifier.height(8.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = handleInput,
-                onValueChange = { handleInput = it },
-                placeholder = {
-                    Text(
-                        text = "@username or influencer name",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = InkCharcoal
-                    )
-                },
-                singleLine = true,
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = InkBlack),
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = PitchBlack,
-                    unfocusedBorderColor = CeramicBorder,
-                    focusedContainerColor = PorcelainSurface,
-                    unfocusedContainerColor = PorcelainSurface,
-                    cursorColor = PitchBlack
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("block_influencer_input")
-            )
-
-            Box(
-                modifier = Modifier
-                    .height(52.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(PitchBlack)
-                    .clickable {
-                        val cleaned = handleInput.trim().removePrefix("@")
-                        if (cleaned.length >= 2) {
-                            onAddBlockedHandle(cleaned)
-                            handleInput = ""
-                        }
-                    }
-                    .padding(horizontal = 14.dp)
-                    .testTag("block_influencer_add_button"),
-                contentAlignment = Alignment.Center
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Filled.Add,
-                        contentDescription = "Block influencer",
-                        tint = PureWhite,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = "BLOCK",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
-                        color = PureWhite
-                    )
-                }
-            }
-        }
-
-        if (blockedKeywords.isNotEmpty()) {
-            Spacer(Modifier.height(8.dp))
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                blockedKeywords.take(12).forEach { rule ->
-                    Row(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(PitchBlack)
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = rule.pattern,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = PureWhite
-                        )
-                        if (!uiState.settings.totalProtectionEnabled && !uiState.settings.permanentLockEnabled) {
-                            Spacer(Modifier.width(5.dp))
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = "Remove ${rule.pattern}",
-                                tint = PureWhite,
-                                modifier = Modifier
-                                    .size(13.dp)
-                                    .clickable { onDeleteBlockedRule(rule.id) }
-                            )
-                        }
-                    }
-                }
-            }
-        }
 
         Spacer(Modifier.height(16.dp))
 

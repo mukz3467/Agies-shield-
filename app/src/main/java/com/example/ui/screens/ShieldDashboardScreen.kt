@@ -86,8 +86,6 @@ fun ShieldDashboardScreen(
     onOpenUrgeReset: () -> Unit,
     onOpenAdvancedSettings: () -> Unit,
     onOpenPlatformSafetyGuide: () -> Unit,
-    onAddBlockedHandle: (String) -> Unit,
-    onDeleteBlockedRule: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val status = uiState.protectionStatus
@@ -433,9 +431,7 @@ fun ShieldDashboardScreen(
         item {
             AiSocialContentShieldSection(
                 uiState = uiState,
-                onOpenPlatformSafetyGuide = onOpenPlatformSafetyGuide,
-                onAddBlockedHandle = onAddBlockedHandle,
-                onDeleteBlockedRule = onDeleteBlockedRule
+                onOpenPlatformSafetyGuide = onOpenPlatformSafetyGuide
             )
         }
 

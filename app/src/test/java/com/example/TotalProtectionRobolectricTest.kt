@@ -298,9 +298,7 @@ class TotalProtectionRobolectricTest {
                     onCancelProtectionOff96h = {},
                     onOpenUrgeReset = {},
                     onOpenAdvancedSettings = {},
-                    onOpenPlatformSafetyGuide = {},
-                    onAddBlockedHandle = {},
-                    onDeleteBlockedRule = {}
+                    onOpenPlatformSafetyGuide = {}
                 )
             }
         }
@@ -311,6 +309,8 @@ class TotalProtectionRobolectricTest {
         composeTestRule.onNodeWithTag("one_tap_total_protection_button").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("protection_off_countdown_text").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("open_uninstall_gate_button").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("block_influencer_input").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("block_influencer_add_button").assertDoesNotExist()
     }
 
     @Test

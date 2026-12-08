@@ -143,52 +143,6 @@ fun AdvancedSettingsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // 0. Live DNS & Vision Runtime Telemetry
-                Text(
-                    text = "LIVE RUNTIME DIAGNOSTICS",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
-                    color = InkBlack
-                )
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(PorcelainSurface)
-                        .border(1.2.dp, CeramicBorder, RoundedCornerShape(14.dp))
-                        .padding(12.dp)
-                        .testTag("live_runtime_diagnostics_card"),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    val vpnStateLabel = when {
-                        uiState.isVpnRunning && uiState.isVpnInterfaceEstablished -> "ESTABLISHED"
-                        uiState.isVpnStarting -> "STARTING"
-                        else -> "DISCONNECTED"
-                    }
-                    Text(
-                        text = "VPN TUN Interface: $vpnStateLabel",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                        color = InkBlack
-                    )
-                    Text(
-                        text = "DNS Packets: ${uiState.dnsRequestsReceived} recv • ${uiState.dnsRequestsBlocked} blocked • ${uiState.dnsRequestsForwarded} fwd • ${uiState.dnsErrorsCount} err",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = InkCharcoal
-                    )
-                    Text(
-                        text = "Visual Analyzer: ${uiState.visualAnalysisState.name} (${uiState.visualFramesAnalyzed} frames)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = InkCharcoal
-                    )
-                    uiState.lastVisualAnalysisError?.let { err ->
-                        Text(
-                            text = "Vision Note: $err",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = CrimsonAlert
-                        )
-                    }
-                }
-
                 // 1. AI Social Filtering Tuning (Auto-enabled by Total Protection)
                 Text(
                     text = "AI CONTENT SHIELD TUNING",

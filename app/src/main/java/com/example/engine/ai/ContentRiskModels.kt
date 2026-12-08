@@ -59,6 +59,25 @@ data class VisualFrameFeatures(
 )
 
 /**
+ * Honest internal runtime status of the on-device video monitoring engine.
+ * Distinguishes fully active visual + metadata monitoring from text-only/partial availability,
+ * missing permissions, and runtime service failures.
+ */
+enum class VideoMonitoringStatus {
+    /** Accessibility connected and on-device visual + contextual video monitoring active. */
+    ACTIVE,
+
+    /** Accessibility connected (text/metadata/URL), but visual frame sampling is unavailable or paused. */
+    PARTIALLY_AVAILABLE,
+
+    /** Required Accessibility permission is missing. */
+    PERMISSION_MISSING,
+
+    /** Accessibility service disconnected or visual analyzer encountered repeated runtime failures. */
+    SERVICE_FAILED
+}
+
+/**
  * Complete multi-layer signal bundle passed into [OnDeviceContentClassifier].
  */
 data class AiClassificationInput(
@@ -73,7 +92,8 @@ data class AiClassificationInput(
     val urls: List<String> = emptyList(),
     val isSponsoredOrRecommended: Boolean = false,
     val isContentInaccessible: Boolean = false,
-    val strictMode: Boolean = true
+    val strictMode: Boolean = true,
+    val isVideoSurface: Boolean = false
 )
 
 /**
