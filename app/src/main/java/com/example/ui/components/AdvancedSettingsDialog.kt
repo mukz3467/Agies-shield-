@@ -21,17 +21,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Policy
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.RemoveRedEye
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,10 +61,13 @@ import com.example.R
 import com.example.data.model.DnsProvider
 import com.example.ui.theme.CeramicBorder
 import com.example.ui.theme.CrimsonAlert
+import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldCore
 import com.example.ui.theme.InkBlack
 import com.example.ui.theme.InkCharcoal
+import com.example.ui.theme.InkMuted
 import com.example.ui.theme.PitchBlack
+import com.example.ui.theme.PorcelainRecessed
 import com.example.ui.theme.PorcelainSurface
 import com.example.ui.theme.PureWhite
 import com.example.ui.viewmodel.AegisUiState
@@ -80,7 +85,6 @@ fun AdvancedSettingsDialog(
     onToggleOnDeviceVision: (Boolean) -> Unit,
     onSelectDnsProvider: (DnsProvider) -> Unit,
     onTestQueryChange: (String) -> Unit,
-    onOpenPlatformSafetyGuide: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenAlwaysOnVpnSettings: () -> Unit,
     onOpenPinSetup: () -> Unit,
@@ -181,40 +185,54 @@ fun AdvancedSettingsDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(PorcelainSurface)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isSelected) PureWhite else PorcelainSurface)
                                 .border(
-                                    width = if (isSelected) 1.6.dp else 1.dp,
-                                    color = if (isSelected) PitchBlack else CeramicBorder,
-                                    shape = RoundedCornerShape(12.dp)
+                                    width = if (isSelected) 1.4.dp else 1.dp,
+                                    color = if (isSelected) EmeraldCore else CeramicBorder,
+                                    shape = RoundedCornerShape(14.dp)
                                 )
                                 .clickable { onSelectDnsProvider(provider) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(horizontal = 12.dp, vertical = 11.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.Dns,
-                                contentDescription = null,
-                                tint = PitchBlack,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(10.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(if (isSelected) EmeraldContainer else PorcelainRecessed),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Dns,
+                                    contentDescription = null,
+                                    tint = if (isSelected) EmeraldCore else InkCharcoal,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = provider.displayName,
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = InkBlack
                                 )
                                 Text(
                                     text = "${provider.primaryIp} • ${provider.subtitle}",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = InkCharcoal
+                                    color = InkMuted
                                 )
                             }
-                            StatusPill3D(
-                                label = if (isSelected) "SELECTED" else "USE",
-                                active = isSelected,
-                                activeColor = EmeraldCore
+                            Spacer(Modifier.width(8.dp))
+                            Icon(
+                                imageVector = if (isSelected) {
+                                    Icons.Filled.CheckCircle
+                                } else {
+                                    Icons.Filled.RadioButtonUnchecked
+                                },
+                                contentDescription = if (isSelected) "Selected" else "Select",
+                                tint = if (isSelected) EmeraldCore else CeramicBorder,
+                                modifier = Modifier.size(22.dp)
                             )
                         }
                     }
@@ -283,19 +301,11 @@ fun AdvancedSettingsDialog(
                     }
                 }
 
-                // 4. Platform Safe-Settings, System Shortcuts & PIN Security
+                // 4. System Shortcuts & PIN Security
                 Text(
                     text = "SYSTEM & SECURITY CONTROLS",
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
                     color = InkBlack
-                )
-
-                AdvancedActionRow(
-                    icon = Icons.Filled.Tune,
-                    title = "Official Platform Safe-Settings Guide",
-                    subtitle = "Strict sensitive-content settings inside Instagram, TikTok, X, Reddit",
-                    onClick = onOpenPlatformSafetyGuide,
-                    testTagName = "advanced_platform_safety_button"
                 )
 
                 AdvancedActionRow(
@@ -378,38 +388,38 @@ private fun AdvancedToggleTile(
             .clip(RoundedCornerShape(14.dp))
             .background(PorcelainSurface)
             .border(
-                width = 1.2.dp,
-                color = if (checked) PitchBlack else CeramicBorder,
+                width = 1.dp,
+                color = CeramicBorder,
                 shape = RoundedCornerShape(14.dp)
             )
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(PitchBlack),
+                .size(38.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(if (checked) EmeraldContainer else PorcelainRecessed),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = PureWhite,
-                modifier = Modifier.size(18.dp)
+                tint = if (checked) EmeraldCore else InkCharcoal,
+                modifier = Modifier.size(19.dp)
             )
         }
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = InkBlack
             )
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = InkCharcoal
+                color = InkMuted
             )
         }
         Spacer(Modifier.width(8.dp))
@@ -435,30 +445,30 @@ private fun AdvancedActionRow(
             .testTag(testTagName)
             .clip(RoundedCornerShape(14.dp))
             .background(PorcelainSurface)
-            .border(1.2.dp, CeramicBorder, RoundedCornerShape(14.dp))
+            .border(1.dp, CeramicBorder, RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(PitchBlack),
+                .size(38.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(PorcelainRecessed),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = PureWhite,
-                modifier = Modifier.size(18.dp)
+                tint = InkBlack,
+                modifier = Modifier.size(19.dp)
             )
         }
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = InkBlack,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -466,10 +476,17 @@ private fun AdvancedActionRow(
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = InkCharcoal,
+                color = InkMuted,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
         }
+        Spacer(Modifier.width(6.dp))
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = InkMuted,
+            modifier = Modifier.size(18.dp)
+        )
     }
 }

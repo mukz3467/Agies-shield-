@@ -71,7 +71,6 @@ import com.example.service.SystemGuardChecker
 import com.example.ui.components.AdvancedSettingsDialog
 import com.example.ui.components.Aegis3DCard
 import com.example.ui.components.PinChallengeDialog
-import com.example.ui.components.PlatformSafetySettingsDialog
 import com.example.ui.components.Tactile3DButton
 import com.example.ui.components.UnifiedPermissionSetupDialog
 import com.example.ui.components.UrgeResetBreathingDialog
@@ -122,7 +121,6 @@ fun AegisShieldApp(
     val tilt by rememberDeviceTilt3D(maxAngleDeg = 12f)
 
     var showUrgeReset by rememberSaveable { mutableStateOf(false) }
-    var showPlatformSafetyGuide by rememberSaveable { mutableStateOf(false) }
     var showAdvancedSettings by rememberSaveable { mutableStateOf(false) }
     var showUninstallGate by rememberSaveable { mutableStateOf(false) }
     var showProtectionOffConfirm by rememberSaveable { mutableStateOf(false) }
@@ -286,8 +284,7 @@ fun AegisShieldApp(
                     },
                     onCancelProtectionOff96h = { viewModel.cancelProtectionOff96h() },
                     onOpenUrgeReset = { showUrgeReset = true },
-                    onOpenAdvancedSettings = { showAdvancedSettings = true },
-                    onOpenPlatformSafetyGuide = { showPlatformSafetyGuide = true }
+                    onOpenAdvancedSettings = { showAdvancedSettings = true }
                 )
             }
 
@@ -494,10 +491,6 @@ fun AegisShieldApp(
             onToggleOnDeviceVision = { viewModel.setOnDeviceVisualSampling(it) },
             onSelectDnsProvider = { viewModel.selectDnsProvider(it) },
             onTestQueryChange = { viewModel.updateTestQuery(it) },
-            onOpenPlatformSafetyGuide = {
-                showAdvancedSettings = false
-                showPlatformSafetyGuide = true
-            },
             onOpenBatterySettings = { viewModel.openBatterySettingsFromAdvanced() },
             onOpenAlwaysOnVpnSettings = { viewModel.openAlwaysOnVpnSettingsFromAdvanced() },
             onOpenPinSetup = {
@@ -550,23 +543,6 @@ fun AegisShieldApp(
         UrgeResetBreathingDialog(
             streakText = uiState.cleanStreakFormatted,
             onDismiss = { showUrgeReset = false }
-        )
-    }
-
-    if (showPlatformSafetyGuide) {
-        PlatformSafetySettingsDialog(
-            onLaunchPlatformApp = { item ->
-                val launchIntent = item.packageNames.firstNotNullOfOrNull { pkgName ->
-                    context.packageManager.getLaunchIntentForPackage(pkgName)
-                }
-                if (launchIntent != null) {
-                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    runCatching { context.startActivity(launchIntent) }
-                } else {
-                    viewModel.showBanner("${item.platformName} is not installed on this device")
-                }
-            },
-            onDismiss = { showPlatformSafetyGuide = false }
         )
     }
 }

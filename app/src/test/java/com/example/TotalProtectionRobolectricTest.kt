@@ -297,8 +297,7 @@ class TotalProtectionRobolectricTest {
                     onRequestProtectionOff96h = {},
                     onCancelProtectionOff96h = {},
                     onOpenUrgeReset = {},
-                    onOpenAdvancedSettings = {},
-                    onOpenPlatformSafetyGuide = {}
+                    onOpenAdvancedSettings = {}
                 )
             }
         }
@@ -309,8 +308,17 @@ class TotalProtectionRobolectricTest {
         composeTestRule.onNodeWithTag("one_tap_total_protection_button").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("protection_off_countdown_text").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("open_uninstall_gate_button").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("ai_social_content_shield_section").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("ai_metric_platforms").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("ai_metric_blocked").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("ai_metric_suspicious").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("open_platform_safety_guide_button").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("ai_activity_history_list").assertDoesNotExist()
         composeTestRule.onNodeWithTag("block_influencer_input").assertDoesNotExist()
         composeTestRule.onNodeWithTag("block_influencer_add_button").assertDoesNotExist()
+        composeTestRule.onNodeWithText("AI Social Media Content Shield").assertDoesNotExist()
+        composeTestRule.onNodeWithText("OFFICIAL PLATFORM SAFE-SETTINGS").assertDoesNotExist()
+        composeTestRule.onNodeWithText("PROTECTION ACTIVITY HISTORY").assertDoesNotExist()
     }
 
     @Test

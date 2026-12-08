@@ -43,11 +43,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.engine.protection.PermissionStep
+import com.example.ui.theme.AmberContainer
+import com.example.ui.theme.AmberGlow
 import com.example.ui.theme.CeramicBorder
+import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldCore
 import com.example.ui.theme.InkBlack
 import com.example.ui.theme.InkCharcoal
+import com.example.ui.theme.InkMuted
 import com.example.ui.theme.PitchBlack
+import com.example.ui.theme.PorcelainRecessed
 import com.example.ui.theme.PorcelainSurface
 import com.example.ui.theme.PureWhite
 import com.example.ui.viewmodel.AegisUiState
@@ -179,15 +184,32 @@ fun UnifiedPermissionSetupDialog(
                                     color = if (isGranted) InkCharcoal else InkBlack,
                                     modifier = Modifier.weight(1f)
                                 )
-                                Text(
-                                    text = when {
-                                        isGranted -> "GRANTED"
-                                        isCurrent -> "NEXT"
-                                        else -> "PENDING"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = if (isGranted) EmeraldCore else InkCharcoal
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                isGranted -> EmeraldContainer
+                                                isCurrent -> AmberContainer
+                                                else -> PorcelainRecessed
+                                            }
+                                        )
+                                        .padding(horizontal = 9.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = when {
+                                            isGranted -> "Granted"
+                                            isCurrent -> "Next"
+                                            else -> "Pending"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = when {
+                                            isGranted -> EmeraldCore
+                                            isCurrent -> AmberGlow
+                                            else -> InkMuted
+                                        }
+                                    )
+                                }
                             }
                         }
                     }

@@ -38,9 +38,11 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,18 +61,23 @@ import com.example.engine.protection.MasterProtectionHeadline
 import com.example.engine.protection.ProtectionStatusManager
 import com.example.engine.protection.RepairAction
 import com.example.ui.components.Aegis3DCard
-import com.example.ui.components.AiSocialContentShieldSection
 import com.example.ui.components.Shield3DCenterpiece
 import com.example.ui.components.StatusPill3D
 import com.example.ui.components.Tactile3DButton
 import com.example.ui.components.Tilt3DState
+import com.example.ui.theme.AmberContainer
+import com.example.ui.theme.AmberGlow
 import com.example.ui.theme.AmberStandby
 import com.example.ui.theme.CeramicBorder
 import com.example.ui.theme.CrimsonAlert
+import com.example.ui.theme.CrimsonContainer
+import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldCore
 import com.example.ui.theme.InkBlack
 import com.example.ui.theme.InkCharcoal
+import com.example.ui.theme.InkMuted
 import com.example.ui.theme.PitchBlack
+import com.example.ui.theme.PorcelainRecessed
 import com.example.ui.theme.PorcelainSurface
 import com.example.ui.theme.PureWhite
 import com.example.ui.viewmodel.AegisUiState
@@ -85,7 +92,6 @@ fun ShieldDashboardScreen(
     onCancelProtectionOff96h: () -> Unit,
     onOpenUrgeReset: () -> Unit,
     onOpenAdvancedSettings: () -> Unit,
-    onOpenPlatformSafetyGuide: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val status = uiState.protectionStatus
@@ -393,7 +399,7 @@ fun ShieldDashboardScreen(
                     .fillMaxWidth()
                     .widthIn(max = 600.dp)
                     .testTag("unified_protection_status_card"),
-                contentPadding = PaddingValues(18.dp)
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -401,38 +407,46 @@ fun ShieldDashboardScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "LIVE PROTECTION VERIFICATION",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
-                        color = InkBlack
+                        text = "PROTECTION LAYERS",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        color = InkCharcoal
                     )
-                    Text(
-                        text = "${status.activeLayerCount}/${status.totalLayerCount} VERIFIED",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = if (status.isTotalProtectionActive) EmeraldCore else InkCharcoal
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                if (status.isTotalProtectionActive) EmeraldContainer else PorcelainRecessed
+                            )
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "${status.activeLayerCount}/${status.totalLayerCount} Active",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (status.isTotalProtectionActive) EmeraldCore else InkCharcoal
+                        )
+                    }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(6.dp))
 
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    status.layers.forEach { report ->
+                Column {
+                    status.layers.forEachIndexed { index, report ->
                         VerifiedLayerRow(
                             report = report,
                             onRepairClick = {
                                 report.repairAction?.let(onRepairActionClick)
                             }
                         )
+                        if (index < status.layers.lastIndex) {
+                            HorizontalDivider(
+                                thickness = 0.8.dp,
+                                color = CeramicBorder.copy(alpha = 0.65f),
+                                modifier = Modifier.padding(start = 54.dp)
+                            )
+                        }
                     }
                 }
             }
-        }
-
-        // AI Social Media Content Shield Section
-        item {
-            AiSocialContentShieldSection(
-                uiState = uiState,
-                onOpenPlatformSafetyGuide = onOpenPlatformSafetyGuide
-            )
         }
 
         // Emergency Urge Reset 3D Grounding Card
@@ -585,130 +599,180 @@ private fun VerifiedLayerRow(
         else -> Icons.Filled.BatteryChargingFull
     }
 
-    val stateDotColor = when (report.state) {
+    val iconContainerColor = when (report.state) {
+        LayerHealthState.ACTIVE -> EmeraldContainer
+        LayerHealthState.NEEDS_PERMISSION -> AmberContainer
+        LayerHealthState.STARTING -> PorcelainRecessed
+        LayerHealthState.FAILED -> CrimsonContainer
+        LayerHealthState.UNAVAILABLE -> PorcelainRecessed
+    }
+
+    val iconTintColor = when (report.state) {
         LayerHealthState.ACTIVE -> EmeraldCore
-        LayerHealthState.NEEDS_PERMISSION -> AmberStandby
+        LayerHealthState.NEEDS_PERMISSION -> AmberGlow
         LayerHealthState.STARTING -> AmberStandby
         LayerHealthState.FAILED -> CrimsonAlert
-        LayerHealthState.UNAVAILABLE -> AmberStandby
+        LayerHealthState.UNAVAILABLE -> InkMuted
     }
 
-    val stateIcon = when (report.state) {
-        LayerHealthState.ACTIVE -> Icons.Filled.CheckCircle
-        LayerHealthState.NEEDS_PERMISSION -> Icons.Filled.WarningAmber
-        LayerHealthState.STARTING -> Icons.Filled.HourglassTop
-        LayerHealthState.FAILED -> Icons.Filled.ErrorOutline
-        LayerHealthState.UNAVAILABLE -> Icons.Filled.WarningAmber
+    val statusLabel = when (report.state) {
+        LayerHealthState.ACTIVE -> "Active"
+        LayerHealthState.NEEDS_PERMISSION -> "Permission required"
+        LayerHealthState.STARTING -> "Starting..."
+        LayerHealthState.FAILED -> "Needs attention"
+        LayerHealthState.UNAVAILABLE -> "Limited on this device"
     }
 
-    Column(
+    val isActionable = report.state != LayerHealthState.ACTIVE &&
+        report.state != LayerHealthState.STARTING &&
+        report.repairAction != null
+
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("layer_status_${report.id}")
-            .clip(RoundedCornerShape(14.dp))
-            .background(PorcelainSurface)
-            .border(
-                width = 1.3.dp,
-                color = when (report.state) {
-                    LayerHealthState.ACTIVE -> PitchBlack
-                    LayerHealthState.FAILED -> CrimsonAlert
-                    LayerHealthState.NEEDS_PERMISSION,
-                    LayerHealthState.STARTING,
-                    LayerHealthState.UNAVAILABLE -> CeramicBorder
-                },
-                shape = RoundedCornerShape(14.dp)
-            )
+            .clip(RoundedCornerShape(12.dp))
             .then(
-                if (report.state != LayerHealthState.ACTIVE &&
-                    report.state != LayerHealthState.STARTING &&
-                    report.repairAction != null
-                ) {
+                if (isActionable) {
                     Modifier.clickable(onClick = onRepairClick)
                 } else {
                     Modifier
                 }
             )
-            .padding(12.dp)
+            .padding(vertical = 12.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
+        // Soft semantic icon tile
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(iconContainerColor),
+            contentAlignment = Alignment.Center
         ) {
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(PitchBlack),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = PureWhite,
-                    modifier = Modifier.size(19.dp)
-                )
-            }
-            Spacer(Modifier.width(10.dp))
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTintColor,
+                modifier = Modifier.size(21.dp)
+            )
+        }
+
+        Spacer(Modifier.width(12.dp))
+
+        // Full untruncated title, calm inline status indicator, and concise detail
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = report.title,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = InkBlack,
-                modifier = Modifier.weight(1f),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(Modifier.width(8.dp))
-            Row(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(PitchBlack)
-                    .padding(horizontal = 9.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = stateIcon,
-                    contentDescription = null,
-                    tint = stateDotColor,
-                    modifier = Modifier.size(12.dp)
+
+            Spacer(Modifier.height(3.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(iconTintColor)
                 )
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(6.dp))
                 Text(
-                    text = report.state.displayLabel,
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Black),
-                    color = PureWhite
+                    text = statusLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = iconTintColor,
+                    maxLines = 1
                 )
             }
-        }
 
-        Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(3.dp))
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
             Text(
                 text = report.detail,
                 style = MaterialTheme.typography.bodySmall,
-                color = if (report.state == LayerHealthState.FAILED) CrimsonAlert else InkCharcoal,
-                modifier = Modifier.weight(1f)
+                color = if (report.state == LayerHealthState.FAILED) CrimsonAlert else InkMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
+        }
 
-            if (report.state != LayerHealthState.ACTIVE &&
-                report.state != LayerHealthState.STARTING &&
-                report.repairAction != null
-            ) {
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = if (report.state == LayerHealthState.NEEDS_PERMISSION) "GRANT" else "REPAIR",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Black),
-                    color = PureWhite,
+        Spacer(Modifier.width(10.dp))
+
+        // Single clean trailing status or subtle outlined action button
+        when {
+            report.state == LayerHealthState.ACTIVE -> {
+                Box(
                     modifier = Modifier
+                        .size(30.dp)
                         .clip(CircleShape)
-                        .background(PitchBlack)
-                        .clickable(onClick = onRepairClick)
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .background(EmeraldContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CheckCircle,
+                        contentDescription = "Active",
+                        tint = EmeraldCore,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            report.state == LayerHealthState.STARTING -> {
+                Icon(
+                    imageVector = Icons.Filled.HourglassTop,
+                    contentDescription = "Starting",
+                    tint = AmberStandby,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            isActionable -> {
+                val actionLabel = if (report.state == LayerHealthState.NEEDS_PERMISSION) {
+                    "Allow"
+                } else {
+                    "Fix"
+                }
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .testTag("repair_${report.id}_button")
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(PureWhite)
+                        .border(
+                            width = 1.dp,
+                            color = if (report.state == LayerHealthState.FAILED) CrimsonAlert else CeramicBorder,
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        .clickable(onClick = onRepairClick)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = actionLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (report.state == LayerHealthState.FAILED) CrimsonAlert else InkBlack
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = if (report.state == LayerHealthState.FAILED) CrimsonAlert else InkCharcoal,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
+
+            else -> {
+                Icon(
+                    imageVector = Icons.Filled.WarningAmber,
+                    contentDescription = "Limited",
+                    tint = InkMuted,
+                    modifier = Modifier.size(20.dp)
                 )
             }
         }
