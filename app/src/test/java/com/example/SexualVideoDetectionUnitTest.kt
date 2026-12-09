@@ -445,7 +445,8 @@ class SexualVideoDetectionUnitTest {
         assertEquals(VideoSkipOutcome.CONCEALED_VIA_OVERLAY_FALLBACK, outcomeC)
         assertTrue(overlayCalledC)
 
-        // Case D: Non-vertical video player exits cleanly via Back; if Back fails, falls back to overlay; if both fail -> FAILED
+        // Case D: Non-scrollable standalone video player NEVER uses routine GLOBAL_ACTION_BACK;
+        // falls back cleanly to non-closing overlay concealment; if overlay fails -> FAILED
         val detailVideoCard = ExtractedFeedCard(
             platformKey = "youtube",
             surfaceType = "video_player",
@@ -456,6 +457,7 @@ class SexualVideoDetectionUnitTest {
             hasVideoPlayer = true,
             isVerticalVideoFeed = false
         )
+        var backCalledD1 = false
         var outcomeD1: VideoSkipOutcome? = null
         VideoSkipCoordinator.executeSkipOrConceal(
             card = detailVideoCard,
@@ -465,11 +467,15 @@ class SexualVideoDetectionUnitTest {
             host = object : VideoSkipHost {
                 override fun tryScrollForwardOnVideoContainer() = false
                 override fun dispatchVerifiedSwipeUpGesture(onCompleted: (Boolean) -> Unit) = false
-                override fun tryNavigateBack() = true
+                override fun tryNavigateBack(): Boolean {
+                    backCalledD1 = true
+                    return true
+                }
                 override fun showConcealmentOverlayFallback(platformName: String, reason: String, signature: String) = true
             }
         ) { outcomeD1 = it }
-        assertEquals(VideoSkipOutcome.EXITED_VIA_BACK, outcomeD1)
+        assertFalse("Routine filtering must never call GLOBAL_ACTION_BACK", backCalledD1)
+        assertEquals(VideoSkipOutcome.CONCEALED_VIA_OVERLAY_FALLBACK, outcomeD1)
 
         var outcomeD2: VideoSkipOutcome? = null
         VideoSkipCoordinator.executeSkipOrConceal(

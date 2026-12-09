@@ -188,6 +188,139 @@ class FeedShieldOverlayController(private val serviceContext: Context) {
     }
 
     /**
+     * Non-closing in-app shield overlay for explicit search queries, URLs, incognito banners,
+     * NSFW toggles, or explicit links. Keeps the foreground app open cleanly without sending
+     * GLOBAL_ACTION_BACK or GLOBAL_ACTION_HOME.
+     */
+    fun showBlockedContentOverlay(
+        platformName: String,
+        reason: String,
+        signature: String,
+        onContinueInApp: () -> Unit = {}
+    ) {
+        blockingOverlayVisible = true
+        mainHandler.post {
+            if (suspiciousOverlayView != null && activeSignature == signature) {
+                return@post
+            }
+            removeSuspiciousOverlayInternal()
+            activeSignature = signature
+
+            val root = LinearLayout(serviceContext).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setBackgroundColor(Color.argb(246, 10, 10, 12))
+                val pad = dp(24)
+                setPadding(pad, pad, pad, pad)
+                isClickable = true
+                isFocusable = true
+            }
+
+            val card = LinearLayout(serviceContext).apply {
+                orientation = LinearLayout.VERTICAL
+                val cardPad = dp(22)
+                setPadding(cardPad, cardPad, cardPad, cardPad)
+                background = GradientDrawable().apply {
+                    setColor(Color.WHITE)
+                    cornerRadius = dp(22).toFloat()
+                    setStroke(dp(2), Color.BLACK)
+                }
+            }
+
+            val badge = TextView(serviceContext).apply {
+                text = "AEGIS SHIELD • CONTENT BLOCKED"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.DEFAULT_BOLD
+                val hPad = dp(12)
+                val vPad = dp(6)
+                setPadding(hPad, vPad, hPad, vPad)
+                background = GradientDrawable().apply {
+                    setColor(Color.BLACK)
+                    cornerRadius = dp(10).toFloat()
+                }
+            }
+
+            val title = TextView(serviceContext).apply {
+                text = "BLOCKED ON ${platformName.uppercase()}"
+                setTextColor(Color.BLACK)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                typeface = Typeface.DEFAULT_BOLD
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(14) }
+            }
+
+            val subtitle = TextView(serviceContext).apply {
+                text = "$reason\n\nAegis Shield blocked this input without closing your app."
+                setTextColor(Color.rgb(42, 42, 48))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+
+            val continueButton = Button(serviceContext).apply {
+                text = "CONTINUE SAFELY"
+                contentDescription = "Dismiss warning and stay safely in app"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                isAllCaps = true
+                minHeight = dp(50)
+                background = GradientDrawable().apply {
+                    setColor(Color.BLACK)
+                    cornerRadius = dp(14).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(18) }
+                setOnClickListener {
+                    removeSuspiciousOverlayInternal()
+                    onContinueInApp()
+                }
+            }
+
+            card.addView(badge)
+            card.addView(title)
+            card.addView(subtitle)
+            card.addView(continueButton)
+
+            root.addView(
+                card,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+
+            val layoutParams = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.CENTER
+            }
+
+            runCatching {
+                windowManager.addView(root, layoutParams)
+                suspiciousOverlayView = root
+                blockingOverlayVisible = true
+            }.onFailure {
+                suspiciousOverlayView = null
+                activeSignature = null
+                blockingOverlayVisible = false
+            }
+        }
+    }
+
+    /**
      * Conceals the currently visible suspicious feed card behind a matte obsidian privacy veil
      * with immediate "SKIP & HIDE CARD" and "DISMISS" controls.
      */

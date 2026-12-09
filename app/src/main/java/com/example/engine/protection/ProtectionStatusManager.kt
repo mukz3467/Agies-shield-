@@ -31,7 +31,7 @@ object ProtectionStatusManager {
         if (!env.deviceAdminActive) {
             missing.add(PermissionStep.DEVICE_ADMIN)
         }
-        if (!env.batteryOptimizationIgnored) {
+        if (!env.batteryOptimizationIgnored || env.backgroundRestrictedByOs) {
             missing.add(PermissionStep.BATTERY_OPTIMIZATION)
         }
         return missing
@@ -215,6 +215,10 @@ object ProtectionStatusManager {
         }
 
         // 5. Notification & Background Survival Readiness
+        val oemLabel = env.oemManufacturerName.trim()
+            .takeIf { it.isNotEmpty() }
+            ?.replaceFirstChar { it.uppercase() }
+            ?: "this device"
         val bgReport = when {
             env.sdkInt >= 33 && !env.notificationGranted -> LayerHealthReport(
                 id = LAYER_BACKGROUND_ALERTS,
@@ -223,18 +227,33 @@ object ProtectionStatusManager {
                 detail = "Notification permission is denied — background repair alerts cannot be shown.",
                 repairAction = RepairAction.GRANT_NOTIFICATION
             )
+            env.backgroundRestrictedByOs -> LayerHealthReport(
+                id = LAYER_BACKGROUND_ALERTS,
+                title = "Background Survival & Alerts",
+                state = LayerHealthState.NEEDS_PERMISSION,
+                detail = "Android or $oemLabel background restriction is blocking Aegis Shield. Set Battery to Unrestricted in App Info.",
+                repairAction = RepairAction.IGNORE_BATTERY_OPTIMIZATION
+            )
             !env.batteryOptimizationIgnored -> LayerHealthReport(
                 id = LAYER_BACKGROUND_ALERTS,
                 title = "Background Survival & Alerts",
                 state = LayerHealthState.NEEDS_PERMISSION,
-                detail = "Battery optimization is still restricting Aegis Shield in the background.",
+                detail = if (env.hasAggressiveOemBatteryPolicy) {
+                    "Battery optimization is still restricting Aegis Shield. On $oemLabel devices, also allow Unrestricted battery / Auto-start in system settings."
+                } else {
+                    "Battery optimization is still restricting Aegis Shield in the background."
+                },
                 repairAction = RepairAction.IGNORE_BATTERY_OPTIMIZATION
             )
             else -> LayerHealthReport(
                 id = LAYER_BACKGROUND_ALERTS,
                 title = "Background Survival & Alerts",
                 state = LayerHealthState.ACTIVE,
-                detail = "Unrestricted battery & status alert permissions granted."
+                detail = if (env.hasAggressiveOemBatteryPolicy) {
+                    "Android battery exemption granted. If $oemLabel pauses background services, also allow Auto-start / Unrestricted battery in device settings."
+                } else {
+                    "Unrestricted battery & status alert permissions granted."
+                }
             )
         }
 

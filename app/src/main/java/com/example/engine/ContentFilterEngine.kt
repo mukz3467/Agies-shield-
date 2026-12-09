@@ -180,6 +180,34 @@ object ContentFilterEngine {
         val pkgLower = packageName.lowercase(Locale.US)
         if (pkgLower.contains("packageinstaller")) return true
 
+        // Never block Battery Optimization, Unrestricted Background, or Notification setup screens
+        val isBenignBatteryOrNotificationScreen = (
+            combinedTextLower.contains("battery optimization") ||
+                combinedTextLower.contains("battery usage") ||
+                combinedTextLower.contains("unrestricted") ||
+                combinedTextLower.contains("allow background") ||
+                combinedTextLower.contains("background usage") ||
+                combinedTextLower.contains("auto-start") ||
+                combinedTextLower.contains("autostart") ||
+                combinedTextLower.contains("app notifications")
+            ) && !combinedTextLower.contains("do you want to uninstall") &&
+            !combinedTextLower.contains("uninstall this app") &&
+            !combinedTextLower.contains("deactivate this device admin")
+        if (isBenignBatteryOrNotificationScreen) return false
+
+        // On home screen launchers, require an explicit uninstall/removal confirmation prompt
+        val isLauncherSurface = pkgLower.contains("launcher") ||
+            pkgLower.contains(".home") ||
+            pkgLower.endsWith("home")
+        if (isLauncherSurface) {
+            return combinedTextLower.contains("do you want to uninstall") ||
+                combinedTextLower.contains("uninstall this app") ||
+                combinedTextLower.contains("uninstall aegis") ||
+                (combinedTextLower.contains("uninstall") && combinedTextLower.contains("cancel")) ||
+                combinedTextLower.contains("remove app") ||
+                combinedTextLower.contains("delete app")
+        }
+
         val dangerMatch = combinedTextLower.contains("uninstall") ||
             combinedTextLower.contains("remove app") ||
             combinedTextLower.contains("delete app") ||
@@ -187,17 +215,11 @@ object ContentFilterEngine {
             combinedTextLower.contains("uninstall this app") ||
             combinedTextLower.contains("force stop") ||
             combinedTextLower.contains("deactivate") ||
-            combinedTextLower.contains("disable") ||
-            combinedTextLower.contains("disconnect") ||
             combinedTextLower.contains("forget vpn") ||
             combinedTextLower.contains("clear data") ||
             combinedTextLower.contains("clear storage") ||
-            combinedTextLower.contains("turn off") ||
             combinedTextLower.contains("stop service") ||
-            combinedTextLower.contains("use aegis shield") ||
-            combinedTextLower.contains("aegis shield shortcut") ||
-            (isDeviceAdminActive && combinedTextLower.contains("device admin")) ||
-            combinedTextLower.contains("private dns")
+            (isDeviceAdminActive && combinedTextLower.contains("deactivate this device admin"))
 
         return dangerMatch
     }
@@ -301,9 +323,11 @@ object ContentFilterEngine {
      */
     fun evaluateSearchOrUrl(rawInput: String): FilterMatchResult {
         val trimmed = rawInput.trim()
-        if (trimmed.length < 3) return FilterMatchResult(false)
+        val hasNonAscii = trimmed.any { it.code > 127 }
+        if (trimmed.length < 2 || (!hasNonAscii && trimmed.length < 3)) return FilterMatchResult(false)
 
-        val lower = trimmed.lowercase(Locale.US)
+        val lower = trimmed.lowercase(Locale.ROOT)
+        val globalNormalized = GlobalMultilingualRules.normalizeForGlobalMatching(trimmed)
         val cfg = configRef.get()
 
         if (lower.contains(".") && !lower.contains(" ")) {
@@ -328,7 +352,10 @@ object ContentFilterEngine {
         if (cfg.blockAdultSites) {
             for (domain in CORE_ADULT_DOMAINS) {
                 val base = domain.substringBeforeLast(".")
-                if (base.length >= 5 && containsKeywordBoundary(lower, base)) {
+                if (base.length >= 6 &&
+                    base !in COMMON_ENGLISH_DOMAIN_BASES &&
+                    containsKeywordBoundary(lower, base)
+                ) {
                     return FilterMatchResult(true, domain, "Porn Site Search")
                 }
             }
@@ -354,6 +381,9 @@ object ContentFilterEngine {
                     }
                 }
             }
+            GlobalMultilingualRules.matchExplicitMultilingual(globalNormalized)?.let { matched ->
+                return FilterMatchResult(true, matched, "Explicit Global Term")
+            }
             for (scriptTerm in URDU_HINDI_EXPLICIT_TERMS) {
                 if (trimmed.contains(scriptTerm)) {
                     return FilterMatchResult(true, scriptTerm, "Explicit Script Term")
@@ -372,8 +402,12 @@ object ContentFilterEngine {
      */
     fun evaluateVisibleContentHeader(rawText: String): FilterMatchResult {
         val trimmed = rawText.trim()
-        if (trimmed.length < 3 || trimmed.length > 160) return FilterMatchResult(false)
-        val lower = trimmed.lowercase(Locale.US)
+        val hasNonAscii = trimmed.any { it.code > 127 }
+        if (trimmed.length < 2 || (!hasNonAscii && trimmed.length < 3) || trimmed.length > 360) {
+            return FilterMatchResult(false)
+        }
+        val lower = trimmed.lowercase(Locale.ROOT)
+        val globalNormalized = GlobalMultilingualRules.normalizeForGlobalMatching(trimmed)
         val cfg = configRef.get()
 
         for (customKw in cfg.customKeywords) {
@@ -395,6 +429,9 @@ object ContentFilterEngine {
                         return FilterMatchResult(true, phrase, "Explicit Porn Result")
                     }
                 }
+            }
+            GlobalMultilingualRules.matchExplicitMultilingual(globalNormalized)?.let { matched ->
+                return FilterMatchResult(true, matched, "Explicit Global Content")
             }
             for (scriptTerm in URDU_HINDI_EXPLICIT_TERMS) {
                 if (trimmed.contains(scriptTerm)) {
@@ -507,7 +544,7 @@ object ContentFilterEngine {
      */
     fun evaluateSuggestiveFeedCaption(rawText: String): FilterMatchResult {
         val trimmed = rawText.trim()
-        if (trimmed.length < 3 || trimmed.length > 260) return FilterMatchResult(false)
+        if (trimmed.length < 3 || trimmed.length > 320) return FilterMatchResult(false)
         val lower = trimmed.lowercase(Locale.US)
 
         // First check explicit porn rules
@@ -525,6 +562,26 @@ object ContentFilterEngine {
             }
         }
         return FilterMatchResult(false)
+    }
+
+    /**
+     * Counts distinct suggestive feed hashtags in a single card's text so the classifier can
+     * strictly distinguish a single weak hashtag (must ALLOW) from corroborated multi-signal context.
+     */
+    fun countSuggestiveFeedHashtags(rawText: String): Int {
+        val lower = rawText.trim().lowercase(Locale.US)
+        if (lower.length < 3) return 0
+        return SUGGESTIVE_FEED_HASHTAGS.count { lower.contains(it) }
+    }
+
+    /**
+     * Matches multi-word suggestive/provocative feed phrases (English + Roman Urdu) without
+     * treating a single generic hashtag as a phrase match.
+     */
+    fun matchSuggestiveFeedPhrase(rawText: String): String? {
+        val lower = rawText.trim().lowercase(Locale.US)
+        if (lower.length < 4) return null
+        return SUGGESTIVE_FEED_PHRASES.firstOrNull { lower.contains(it) }
     }
 
     /**
@@ -643,8 +700,7 @@ object ContentFilterEngine {
                     textLower.contains("nsfw (18+)") ||
                     textLower.contains("nsfw community") ||
                     textLower.contains("18+ community") ||
-                    textLower.contains("blur nsfw images") ||
-                    textLower.contains("mature content")
+                    textLower.contains("blur nsfw images")
                 ) {
                     "Reddit NSFW / 18+ Gate Blocked"
                 } else null
@@ -655,8 +711,7 @@ object ContentFilterEngine {
                     textLower.contains("hide sensitive content") ||
                     textLower.contains("show sensitive content") ||
                     textLower.contains("potentially sensitive content") ||
-                    textLower.contains("may contain sensitive content") ||
-                    textLower.contains("sensitive media")
+                    textLower.contains("may contain sensitive content")
                 ) {
                     "X Sensitive Media Guard Blocked"
                 } else null
@@ -664,7 +719,6 @@ object ContentFilterEngine {
 
             "org.telegram.messenger", "org.telegram.messenger.web" -> {
                 if (textLower.contains("disable filtering") ||
-                    textLower.contains("sensitive content") ||
                     textLower.contains("18+ channel") ||
                     textLower.contains("adult group") ||
                     textLower.contains("nsfw group") ||
@@ -684,13 +738,22 @@ object ContentFilterEngine {
      * normal multi-letter words (zero false positives on normal text).
      */
     internal fun buildBypassNormalizedVariants(lower: String): List<String> {
-        val result = ArrayList<String>(3)
+        val result = ArrayList<String>(4)
         result.add(lower)
 
+        // 0) Global Unicode normalization (NFKC stylized fonts, invisible chars, diacritics, Arabic variants)
+        val unicodeNormalized = GlobalMultilingualRules.normalizeForGlobalMatching(lower)
+        val baseForLeet = if (unicodeNormalized.isNotEmpty() && unicodeNormalized != lower) {
+            result.add(unicodeNormalized)
+            unicodeNormalized
+        } else {
+            lower
+        }
+
         // 1) Token-level leetspeak normalization (only applied to tokens containing letters or @/$!)
-        val hasLeetChars = lower.any { it in LEET_TRIGGER_CHARS }
+        val hasLeetChars = baseForLeet.any { it in LEET_TRIGGER_CHARS }
         val leetNormalized = if (hasLeetChars) {
-            lower.split(Regex("\\s+")).joinToString(" ") { token ->
+            baseForLeet.split(Regex("\\s+")).joinToString(" ") { token ->
                 val hasLetterOrSymbol = token.any { it.isLetter() || it == '@' || it == '$' || it == '!' }
                 if (!hasLetterOrSymbol) {
                     token
@@ -713,9 +776,9 @@ object ContentFilterEngine {
                 }
             }
         } else {
-            lower
+            baseForLeet
         }
-        if (leetNormalized != lower) {
+        if (leetNormalized != baseForLeet && leetNormalized != lower) {
             result.add(leetNormalized)
         }
 
@@ -791,6 +854,13 @@ object ContentFilterEngine {
 
     val BLOCKED_ADULT_TLDS = setOf(
         ".xxx", ".porn", ".sex", ".adult", ".sexy", ".cams", ".webcam"
+    )
+
+    // Common English words that happen to be adult domain names (still blocked as full domains
+    // like candy.ai / deeper.com, but NEVER matched as bare everyday search/screen words).
+    private val COMMON_ENGLISH_DOMAIN_BASES = setOf(
+        "deeper", "blacked", "motherless", "seduced", "undress", "admireme",
+        "exoclick", "candy", "vixen", "tushy", "mofos"
     )
 
     val CORE_ADULT_DOMAINS = setOf(
@@ -912,9 +982,10 @@ object ContentFilterEngine {
 
     private val SUGGESTIVE_FEED_PHRASES = setOf(
         "link in bio 18+", "18+ link in bio", "spicy link in bio", "hot mujra",
-        "sexy dance", "hot bikini", "lingerie try on", "bikini try on",
-        "micro bikini", "see through haul", "transparent saree hot", "hot bhabhi",
-        "thirst trap", "onlyfans link", "spicy content"
+        "ganda mujra", "sexy mujra", "bold mujra", "sexy dance", "hot bikini",
+        "lingerie try on", "bikini try on", "micro bikini", "see through haul",
+        "transparent saree hot", "hot bhabhi", "sexy bhabhi", "thirst trap",
+        "onlyfans link", "spicy content", "private video call 18+", "paid video call 18+"
     )
 
     private val LEET_TRIGGER_CHARS = charArrayOf('0', '1', '3', '4', '5', '7', '@', '$', '!')
@@ -924,8 +995,8 @@ object ContentFilterEngine {
 
     // Unambiguous Urdu & Hindi script explicit pornography search terms
     private val URDU_HINDI_EXPLICIT_TERMS = setOf(
-        "فحش", "سیکس", "سیکس ویڈیو", "گندی ویڈیو", "گندی فلم", "ننگی لڑکی",
-        "ننگی ویڈیو", "چدائی", "پورن", "بلو فلم", "ایکس ایکس ایکس",
+        "فحش", "فحش ویڈیو", "سیکس", "سیکس ویڈیو", "سیکس کلپ", "گندی ویڈیو", "گندی فلم",
+        "ننگی لڑکی", "ننگی ویڈیو", "ننگی تصویر", "چدائی", "پورن", "بلو فلم", "ایکس ایکس ایکس",
         "सेक्स वीडियो", "पॉर्न", "अश्लील वीडियो", "गंदी वीडियो", "नंगी लड़की",
         "चूदाई", "ब्लू फिल्म"
     )

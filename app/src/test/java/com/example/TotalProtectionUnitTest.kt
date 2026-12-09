@@ -325,7 +325,7 @@ class TotalProtectionUnitTest {
         assertEquals(ContentCategory.ADULT_OR_SEXUAL, explicitSearch.category)
         assertEquals(ContentRiskLevel.UNSAFE, explicitSearch.riskLevel)
 
-        // 3. SUGGESTIVE: Skin exposure alone without explicit/suggestive labels never becomes ADULT_OR_SEXUAL
+        // 3a. Skin exposure alone on a normal beach vlog MUST ALLOW (never concealed or blocked)
         val skinOnly = OnDeviceContentClassifier.classify(
             AiClassificationInput(
                 platformKey = "tiktok",
@@ -341,8 +341,19 @@ class TotalProtectionUnitTest {
                 strictMode = true
             )
         )
-        assertEquals(ContentCategory.SUGGESTIVE, skinOnly.category)
-        assertEquals(ContentRiskLevel.SUSPICIOUS, skinOnly.riskLevel)
+        assertEquals(ContentRiskLevel.SAFE, skinOnly.riskLevel)
+
+        // 3b. Corroborated suggestive content in balanced mode -> SUGGESTIVE / SUSPICIOUS
+        val corroboratedSuggestive = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "instagram",
+                captionText = "Watch this lingerie try on",
+                imageLabels = listOf("Lingerie" to 0.74f),
+                strictMode = false
+            )
+        )
+        assertEquals(ContentCategory.SUGGESTIVE, corroboratedSuggestive.category)
+        assertEquals(ContentRiskLevel.SUSPICIOUS, corroboratedSuggestive.riskLevel)
 
         // 4. Corroborated skin + suggestive visual label -> ADULT_OR_SEXUAL
         val corroborated = OnDeviceContentClassifier.classify(

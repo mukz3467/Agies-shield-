@@ -65,6 +65,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.engine.protection.OnboardingSessionGuard
 import com.example.engine.protection.PermissionStep
 import com.example.service.AegisAccessibilityService
 import com.example.service.SystemGuardChecker
@@ -151,7 +152,15 @@ fun AegisShieldApp(
         viewModel.onPermissionStepCallback(PermissionStep.DEVICE_ADMIN)
     }
 
+    val batteryOptimizationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.onPermissionStepCallback(PermissionStep.BATTERY_OPTIMIZATION)
+    }
+
     fun openAccessibilitySettings() {
+        OnboardingSessionGuard.markPermissionPromptLaunched(PermissionStep.ACCESSIBILITY)
+        AegisAccessibilityService.grantTemporarySettingsBoostGrace()
         runCatching {
             val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -161,12 +170,16 @@ fun AegisShieldApp(
     }
 
     fun openBatteryOptimizationSettings() {
+        OnboardingSessionGuard.markPermissionPromptLaunched(PermissionStep.BATTERY_OPTIMIZATION)
         AegisAccessibilityService.grantTemporarySettingsBoostGrace()
+        val intent = SystemGuardChecker.resolveBatteryOptimizationIntent(context)
         runCatching {
-            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            batteryOptimizationLauncher.launch(intent)
+        }.onFailure {
+            runCatching {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
             }
-            context.startActivity(intent)
         }
     }
 
@@ -181,6 +194,7 @@ fun AegisShieldApp(
     }
 
     fun dispatchPermissionStep(step: PermissionStep) {
+        OnboardingSessionGuard.markPermissionPromptLaunched(step)
         when (step) {
             PermissionStep.NOTIFICATIONS -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -199,6 +213,7 @@ fun AegisShieldApp(
             }
             PermissionStep.ACCESSIBILITY -> openAccessibilitySettings()
             PermissionStep.DEVICE_ADMIN -> {
+                AegisAccessibilityService.grantTemporarySettingsBoostGrace()
                 val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
                     putExtra(
                         DevicePolicyManager.EXTRA_DEVICE_ADMIN,
@@ -216,6 +231,7 @@ fun AegisShieldApp(
     }
 
     fun openDeviceAdminSettings() {
+        AegisAccessibilityService.grantTemporarySettingsBoostGrace()
         runCatching {
             val intent = Intent(Settings.ACTION_SECURITY_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

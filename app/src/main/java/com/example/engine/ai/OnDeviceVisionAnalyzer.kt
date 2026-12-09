@@ -2,6 +2,7 @@ package com.example.engine.ai
 
 import android.accessibilityservice.AccessibilityService
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
 import android.util.Log
@@ -42,7 +43,8 @@ data class OnDeviceVisualSignals(
     val visualFeatures: VisualFrameFeatures,
     val ocrSucceeded: Boolean = true,
     val labelerSucceeded: Boolean = true,
-    val wasCachedDuplicateFrame: Boolean = false
+    val wasCachedDuplicateFrame: Boolean = false,
+    val nsfwScores: NsfwModelScores? = null
 )
 
 /**
@@ -59,8 +61,12 @@ data class OnDeviceVisualSignals(
  * - Explicitly tracks runtime failures via [runtimeState] and [lastError].
  */
 class OnDeviceVisionAnalyzer(
+    context: Context? = null,
     @Volatile private var lowRamMode: Boolean = false
 ) {
+
+    private val nsfwClassifier: OnDeviceNsfwModelClassifier? =
+        context?.let { OnDeviceNsfwModelClassifier(it.applicationContext, lowRamMode) }
 
     private val textRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -90,22 +96,61 @@ class OnDeviceVisionAnalyzer(
 
     fun setLowRamMode(enabled: Boolean) {
         lowRamMode = enabled
+        nsfwClassifier?.setLowRamMode(enabled)
     }
 
     fun isLowRamMode(): Boolean = lowRamMode
 
     /**
-     * Responds to Android memory-pressure callbacks by clearing cached frame entries
-     * and stepping down bitmap resolution to protect device responsiveness.
+     * Responds to Android memory-pressure callbacks by clearing cached frame entries,
+     * releasing the LiteRT model workspace, and stepping down bitmap resolution.
      */
     fun onTrimMemory(level: Int) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             lowRamMode = true
+            nsfwClassifier?.setLowRamMode(true)
+            nsfwClassifier?.releaseForMemoryPressureAsync()
             synchronized(frameCache) {
                 frameCache.evictAll()
             }
             lastProcessedSignals = null
             lastProcessedHash = 0L
+        }
+    }
+
+    /**
+     * Captures a lightweight perceptual 64-bit dHash of the current screen's center media viewport
+     * without running ML inference. Used by post-skip verification to confirm that a swipe or
+     * scroll actually moved away from a detected unsafe video.
+     */
+    suspend fun captureCurrentMediaViewportHash(
+        service: AccessibilityService,
+        executor: Executor
+    ): Long {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 0L
+        val captureOutcome = captureDownscaledBitmapApi30(service, executor)
+        val fullBitmap = (captureOutcome as? CaptureOutcome.Success)?.bitmap ?: return 0L
+        return try {
+            val cropped = VisualFrameAnalyzer.cropNormalizedRegion(
+                source = fullBitmap,
+                leftFraction = 0.0f,
+                topFraction = 0.10f,
+                rightFraction = 1.0f,
+                bottomFraction = 0.82f
+            )
+            if (cropped != null) {
+                try {
+                    VisualFrameAnalyzer.analyzeBitmap(cropped, isCroppedCard = true).frameHash
+                } finally {
+                    if (!cropped.isRecycled) cropped.recycle()
+                }
+            } else {
+                VisualFrameAnalyzer.analyzeBitmap(fullBitmap, isCroppedCard = false).frameHash
+            }
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            if (!fullBitmap.isRecycled) fullBitmap.recycle()
         }
     }
 
@@ -138,7 +183,7 @@ class OnDeviceVisionAnalyzer(
         }
 
         return try {
-            analyzeBitmapOnDevice(bitmap)
+            analyzeBitmapOnDevice(bitmap, isCroppedCard = false)
         } catch (t: Throwable) {
             Log.w(TAG, "On-device visual frame analysis failed", t)
             recordRuntimeFailure("Visual analysis error: ${t.message ?: t.javaClass.simpleName}", isPermanentUnavailable = false)
@@ -150,8 +195,84 @@ class OnDeviceVisionAnalyzer(
         }
     }
 
-    private suspend fun analyzeBitmapOnDevice(bitmap: Bitmap): OnDeviceVisualSignals {
-        val features = VisualFrameAnalyzer.analyzeBitmap(bitmap)
+    /**
+     * Captures ONE downscaled on-device display frame and analyzes each individual visible
+     * feed card strictly within its own cropped screen bounds (when available) so visual
+     * features, ML Kit image labels, and OCR text never bleed between neighboring posts.
+     */
+    suspend fun sampleAndAnalyzeCardRegions(
+        service: AccessibilityService,
+        executor: Executor,
+        cards: List<com.example.engine.social.ExtractedFeedCard>
+    ): Map<Int, OnDeviceVisualSignals> {
+        if (cards.isEmpty()) return emptyMap()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            _runtimeState.value = VisionRuntimeState.UNAVAILABLE
+            _lastError.value = "Android 11+ (API 30) is required for on-device screen frame sampling"
+            return emptyMap()
+        }
+
+        val captureOutcome = captureDownscaledBitmapApi30(service, executor)
+        val fullBitmap = when (captureOutcome) {
+            is CaptureOutcome.Success -> captureOutcome.bitmap
+            CaptureOutcome.SecureOrProtectedWindow -> return emptyMap()
+            is CaptureOutcome.Failed -> {
+                recordRuntimeFailure(captureOutcome.reason, isPermanentUnavailable = captureOutcome.unavailable)
+                return emptyMap()
+            }
+        }
+
+        return try {
+            val results = LinkedHashMap<Int, OnDeviceVisualSignals>(cards.size)
+            var cachedFullFrameSignals: OnDeviceVisualSignals? = null
+
+            for (card in cards) {
+                // Always prefer the isolated media viewport crop (even when cards.size == 1) so
+                // status bars, top app chrome, and bottom navigation bars never dilute NSFW inference.
+                val region = card.preferredVisualRegion()
+                if (region != null && !region.isNearlyFullScreen()) {
+                    val cropped = VisualFrameAnalyzer.cropNormalizedRegion(
+                        source = fullBitmap,
+                        leftFraction = region.left,
+                        topFraction = region.top,
+                        rightFraction = region.right,
+                        bottomFraction = region.bottom
+                    )
+                    if (cropped != null) {
+                        try {
+                            results[card.cardIndex] = analyzeBitmapOnDevice(
+                                bitmap = cropped,
+                                isCroppedCard = true
+                            )
+                        } finally {
+                            if (!cropped.isRecycled) cropped.recycle()
+                        }
+                    }
+                } else {
+                    val signals = cachedFullFrameSignals ?: analyzeBitmapOnDevice(
+                        bitmap = fullBitmap,
+                        isCroppedCard = false
+                    ).also { cachedFullFrameSignals = it }
+                    results[card.cardIndex] = signals
+                }
+            }
+            results
+        } catch (t: Throwable) {
+            Log.w(TAG, "Per-card on-device visual analysis failed", t)
+            recordRuntimeFailure("Visual analysis error: ${t.message ?: t.javaClass.simpleName}", isPermanentUnavailable = false)
+            emptyMap()
+        } finally {
+            if (!fullBitmap.isRecycled) {
+                fullBitmap.recycle()
+            }
+        }
+    }
+
+    private suspend fun analyzeBitmapOnDevice(
+        bitmap: Bitmap,
+        isCroppedCard: Boolean = false
+    ): OnDeviceVisualSignals {
+        val features = VisualFrameAnalyzer.analyzeBitmap(bitmap, isCroppedCard = isCroppedCard)
 
         // Fast-path 1: Exact LRU cache hit for identical frame
         synchronized(frameCache) {
@@ -181,6 +302,10 @@ class OnDeviceVisionAnalyzer(
 
         val inputImage = InputImage.fromBitmap(bitmap, 0)
 
+        // Primary on-device NSFW visual classifier (LiteRT MobileNetV2 5-class offline model)
+        val nsfwScores = nsfwClassifier?.classifyBitmap(bitmap)
+        val nsfwOk = nsfwScores != null && nsfwScores.isModelActive
+
         var ocrOk = false
         val ocrText = runCatching {
             val result = textRecognizer.process(inputImage).awaitOrThrow()
@@ -199,8 +324,8 @@ class OnDeviceVisionAnalyzer(
             Log.w(TAG, "On-device ML Kit Image Labeling inference failed", e)
         }.getOrDefault(emptyList())
 
-        if (!ocrOk && !labelerOk) {
-            recordRuntimeFailure("On-device ML Kit OCR and Image Labeling failed", isPermanentUnavailable = false)
+        if (!nsfwOk && !ocrOk && !labelerOk) {
+            recordRuntimeFailure("On-device visual classifiers (NSFW LiteRT, OCR, Image Labeling) failed", isPermanentUnavailable = false)
         } else {
             consecutiveFailures.set(0)
             _runtimeState.value = VisionRuntimeState.ACTIVE
@@ -214,7 +339,8 @@ class OnDeviceVisionAnalyzer(
             visualFeatures = features,
             ocrSucceeded = ocrOk,
             labelerSucceeded = labelerOk,
-            wasCachedDuplicateFrame = false
+            wasCachedDuplicateFrame = false,
+            nsfwScores = nsfwScores
         )
 
         lastProcessedHash = features.frameHash
@@ -341,6 +467,7 @@ class OnDeviceVisionAnalyzer(
     }
 
     fun close() {
+        runCatching { nsfwClassifier?.close() }
         runCatching { textRecognizer.close() }
         runCatching { imageLabeler.close() }
         synchronized(frameCache) { frameCache.evictAll() }

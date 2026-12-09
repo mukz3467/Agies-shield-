@@ -78,6 +78,41 @@ enum class VideoMonitoringStatus {
 }
 
 /**
+ * Offline 5-class NSFW CNN inference output from the bundled MobileNetV2 TFLite model
+ * (GantMan/nsfw_model, MIT License) executed via LiteRT CompiledModel on-device.
+ *
+ * Output class indices: [0: drawings, 1: hentai, 2: neutral, 3: porn, 4: sexy].
+ */
+data class NsfwModelScores(
+    val drawings: Float,
+    val hentai: Float,
+    val neutral: Float,
+    val porn: Float,
+    val sexy: Float,
+    val inferenceTimeMs: Long = 0L,
+    val isModelActive: Boolean = true
+) {
+    val explicitScore: Float get() = maxOf(porn, hentai)
+    val combinedSexualScore: Float get() = (porn + hentai + sexy).coerceIn(0f, 1f)
+    val safeScore: Float get() = (neutral + drawings).coerceIn(0f, 1f)
+}
+
+/**
+ * Aggregated visual evidence across multiple distinct video frames of the active feed item,
+ * preventing single-frame flicker false positives while catching moving provocative videos
+ * even when no captions, hashtags, or OCR text exist.
+ */
+data class MultiFrameVisualEvidence(
+    val distinctFramesAnalyzed: Int,
+    val maxPornScore: Float,
+    val maxHentaiScore: Float,
+    val maxSexyScore: Float,
+    val meanSexyAndPornScore: Float,
+    val confirmedProvocativeFrames: Int,
+    val confirmedExplicitFrames: Int
+)
+
+/**
  * Complete multi-layer signal bundle passed into [OnDeviceContentClassifier].
  */
 data class AiClassificationInput(
@@ -89,11 +124,14 @@ data class AiClassificationInput(
     val ocrText: String = "",
     val imageLabels: List<Pair<String, Float>> = emptyList(),
     val visualFeatures: VisualFrameFeatures? = null,
+    val nsfwScores: NsfwModelScores? = null,
+    val multiFrameEvidence: MultiFrameVisualEvidence? = null,
     val urls: List<String> = emptyList(),
     val isSponsoredOrRecommended: Boolean = false,
     val isContentInaccessible: Boolean = false,
     val strictMode: Boolean = true,
-    val isVideoSurface: Boolean = false
+    val isVideoSurface: Boolean = false,
+    val hasReliableCardAssociation: Boolean = true
 )
 
 /**

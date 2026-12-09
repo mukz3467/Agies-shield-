@@ -469,17 +469,29 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun aiClassifierStrictModeTightensUncertainRecommendationThreshold() {
-        val uncertainRecommendedCard = AiClassificationInput(
+    fun aiClassifierStrictModeTightensCorroboratedSuggestiveThresholdWithoutSponsoredFalsePositives() {
+        // Single apparel label + sponsored badge alone MUST ALLOW (no sponsored score boost, no single-label block)
+        val singleLabelRecommended = AiClassificationInput(
             platformKey = "instagram",
             captionText = "Suggested for you",
             imageLabels = listOf("Lingerie" to 0.74f),
             isSponsoredOrRecommended = true,
             strictMode = true
         )
-        val strictVerdict = OnDeviceContentClassifier.classify(uncertainRecommendedCard)
+        assertEquals(ContentRiskLevel.SAFE, OnDeviceContentClassifier.classify(singleLabelRecommended).riskLevel)
+
+        // Independently corroborated suggestive post (intimate apparel + sexualized caption)
+        // Strict mode blocks (UNSAFE), balanced mode conceals (SUSPICIOUS)
+        val corroboratedSuggestiveCard = AiClassificationInput(
+            platformKey = "instagram",
+            captionText = "Watch this lingerie try on",
+            imageLabels = listOf("Lingerie" to 0.74f),
+            isSponsoredOrRecommended = false,
+            strictMode = true
+        )
+        val strictVerdict = OnDeviceContentClassifier.classify(corroboratedSuggestiveCard)
         val balancedVerdict = OnDeviceContentClassifier.classify(
-            uncertainRecommendedCard.copy(strictMode = false)
+            corroboratedSuggestiveCard.copy(strictMode = false)
         )
 
         assertEquals(ContentRiskLevel.UNSAFE, strictVerdict.riskLevel)
@@ -540,7 +552,7 @@ class ExampleUnitTest {
         assertEquals(FeedProtectionAction.ALLOW, safeDecision.action)
         assertFalse(safeDecision.wasPreviouslyBlocked)
 
-        // 2. Suspicious card in balanced mode -> HIDE_OR_BLUR_OVERLAY, dismissible once
+        // 2. Corroborated suggestive card in balanced mode -> HIDE_OR_BLUR_OVERLAY, dismissible once
         val suspiciousCard = ExtractedFeedCard(
             platformKey = "instagram",
             surfaceType = "explore_recommendations",
@@ -550,8 +562,32 @@ class ExampleUnitTest {
             isSponsoredOrRecommended = false,
             hasVideoPlayer = false
         )
+        val corroboratingVisuals = com.example.engine.ai.OnDeviceVisualSignals(
+            ocrText = "",
+            imageLabels = listOf("Bikini" to 0.75f),
+            visualFeatures = VisualFrameFeatures(
+                skinPixelRatio = 0.28f,
+                centralSkinClusterRatio = 0.38f,
+                averageLuma = 0.60f,
+                frameHash = 111222L,
+                mediaViewportSkinRatio = 0.28f,
+                peakGridCellSkinRatio = 0.42f
+            )
+        )
+        // Text-only without visual corroboration must ALLOW
+        assertEquals(
+            FeedProtectionAction.ALLOW,
+            RecommendationFeedProtector.evaluateFeedCard(
+                card = suspiciousCard,
+                visualSignals = null,
+                strictMode = false,
+                nowMs = 10_000L
+            ).action
+        )
+
         val suspiciousDecision = RecommendationFeedProtector.evaluateFeedCard(
             card = suspiciousCard,
+            visualSignals = corroboratingVisuals,
             strictMode = false,
             nowMs = 10_000L
         )
@@ -563,6 +599,7 @@ class ExampleUnitTest {
         )
         val afterDismissDecision = RecommendationFeedProtector.evaluateFeedCard(
             card = suspiciousCard,
+            visualSignals = corroboratingVisuals,
             strictMode = false,
             nowMs = 15_000L
         )
@@ -655,8 +692,7 @@ class ExampleUnitTest {
 
     @Test
     fun instagramInfluencerCleanNameVideoAndGridDetectionInStrictMode() {
-        // 1a. Skin-tone heuristic ALONE (zero explicit text, zero suggestive labels) must NEVER classify as ADULT_OR_SEXUAL/UNSAFE;
-        // in strict mode it caps at SUGGESTIVE / SUSPICIOUS so benign skin exposure is not falsely hard-blocked.
+        // 1a. Skin-tone heuristic ALONE (zero explicit text, zero suggestive labels) MUST ALWAYS ALLOW
         val revealingInfluencerVideo = VisualFrameFeatures(
             skinPixelRatio = 0.42f,
             centralSkinClusterRatio = 0.58f,
@@ -674,15 +710,27 @@ class ExampleUnitTest {
                 strictMode = true
             )
         )
-        assertEquals(ContentRiskLevel.SUSPICIOUS, skinOnlyVerdict.riskLevel)
-        assertEquals(com.example.engine.ai.ContentCategory.SUGGESTIVE, skinOnlyVerdict.category)
+        assertEquals(ContentRiskLevel.SAFE, skinOnlyVerdict.riskLevel)
 
-        // 1b. High skin exposure CORROBORATED with suggestive ML Kit visual label (e.g., lingerie/swimwear) -> ADULT_OR_SEXUAL / UNSAFE
+        // 1b. Normal swimwear + skin WITHOUT sexualized context MUST ALLOW (zero beachwear false positive)
+        val beachSwimwearVerdict = OnDeviceContentClassifier.classify(
+            AiClassificationInput(
+                platformKey = "instagram",
+                captionText = "@maya_vlogs summer beach clip",
+                imageLabels = listOf("swimwear" to 0.88f),
+                visualFeatures = revealingInfluencerVideo,
+                isSponsoredOrRecommended = false,
+                strictMode = true
+            )
+        )
+        assertEquals(ContentRiskLevel.SAFE, beachSwimwearVerdict.riskLevel)
+
+        // 1c. High skin exposure CORROBORATED with strict intimate apparel + sexualized framing/context -> UNSAFE
         val corroboratedVerdict = OnDeviceContentClassifier.classify(
             AiClassificationInput(
                 platformKey = "instagram",
-                captionText = "@maya_vlogs new summer clip",
-                imageLabels = listOf("swimwear" to 0.88f),
+                captionText = "@maya_vlogs lingerie try on clip",
+                imageLabels = listOf("lingerie" to 0.88f, "cleavage" to 0.75f),
                 visualFeatures = revealingInfluencerVideo,
                 isSponsoredOrRecommended = false,
                 strictMode = true
@@ -691,7 +739,7 @@ class ExampleUnitTest {
         assertEquals(ContentRiskLevel.UNSAFE, corroboratedVerdict.riskLevel)
         assertEquals(com.example.engine.ai.ContentCategory.ADULT_OR_SEXUAL, corroboratedVerdict.category)
 
-        // 2. Instagram 3-column profile/search grid: overall frame skin is low, single cell is revealing -> SUSPICIOUS
+        // 2. Profile grid skin heuristic ALONE without sexualized context MUST ALLOW
         val profileGridOneRevealingThumb = VisualFrameFeatures(
             skinPixelRatio = 0.14f,
             centralSkinClusterRatio = 0.12f,
@@ -709,13 +757,14 @@ class ExampleUnitTest {
                 strictMode = true
             )
         )
-        assertEquals(ContentRiskLevel.SUSPICIOUS, gridVerdict.riskLevel)
+        assertEquals(ContentRiskLevel.SAFE, gridVerdict.riskLevel)
 
-        // 3. Provocative emoji cluster + influencer bio cue without explicit keywords -> UNSAFE in strict mode
+        // 3. Provocative emoji cluster + strong adult funnel cue corroborated with revealing visual -> UNSAFE
         val emojiBioVerdict = OnDeviceContentClassifier.classify(
             AiClassificationInput(
                 platformKey = "instagram",
-                captionText = "New reel 💦🍑🔥 check link in bio for exclusive content",
+                captionText = "New reel 💦🍑 check my spicy page exclusive 18+",
+                visualFeatures = revealingInfluencerVideo,
                 strictMode = true
             )
         )

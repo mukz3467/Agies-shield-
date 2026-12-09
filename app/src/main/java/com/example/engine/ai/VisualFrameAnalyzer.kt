@@ -13,7 +13,7 @@ object VisualFrameAnalyzer {
     private const val SAMPLE_WIDTH = 64
     private const val SAMPLE_HEIGHT = 64
 
-    fun analyzeBitmap(source: Bitmap): VisualFrameFeatures {
+    fun analyzeBitmap(source: Bitmap, isCroppedCard: Boolean = false): VisualFrameFeatures {
         val scaled = if (source.width != SAMPLE_WIDTH || source.height != SAMPLE_HEIGHT) {
             Bitmap.createScaledBitmap(source, SAMPLE_WIDTH, SAMPLE_HEIGHT, true)
         } else {
@@ -24,13 +24,42 @@ object VisualFrameAnalyzer {
         if (scaled !== source) {
             scaled.recycle()
         }
-        return analyzePixels(pixels, SAMPLE_WIDTH, SAMPLE_HEIGHT)
+        return analyzePixels(pixels, SAMPLE_WIDTH, SAMPLE_HEIGHT, isCroppedCard = isCroppedCard)
+    }
+
+    /**
+     * Safely crops a normalized sub-region [0f..1f] representing one individual feed card
+     * out of a downscaled display bitmap. Returns null if the resulting crop is too small.
+     */
+    fun cropNormalizedRegion(
+        source: Bitmap,
+        leftFraction: Float,
+        topFraction: Float,
+        rightFraction: Float,
+        bottomFraction: Float
+    ): Bitmap? {
+        if (source.isRecycled || source.width < 16 || source.height < 16) return null
+        val x = (source.width * leftFraction.coerceIn(0f, 1f)).toInt().coerceIn(0, source.width - 1)
+        val y = (source.height * topFraction.coerceIn(0f, 1f)).toInt().coerceIn(0, source.height - 1)
+        val right = (source.width * rightFraction.coerceIn(0f, 1f)).toInt().coerceIn(x + 1, source.width)
+        val bottom = (source.height * bottomFraction.coerceIn(0f, 1f)).toInt().coerceIn(y + 1, source.height)
+        val cropW = right - x
+        val cropH = bottom - y
+        if (cropW < 16 || cropH < 16) return null
+        return runCatching {
+            Bitmap.createBitmap(source, x, y, cropW, cropH)
+        }.getOrNull()
     }
 
     /**
      * Pure JVM-testable pixel feature extraction over ARGB_8888 pixel arrays.
      */
-    fun analyzePixels(pixels: IntArray, width: Int, height: Int): VisualFrameFeatures {
+    fun analyzePixels(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        isCroppedCard: Boolean = false
+    ): VisualFrameFeatures {
         if (pixels.isEmpty() || width <= 0 || height <= 0) {
             return VisualFrameFeatures(0f, 0f, 0f, 0L)
         }
@@ -46,14 +75,15 @@ object VisualFrameAnalyzer {
         val cellTotal = IntArray(9)
         val cellSkin = IntArray(9)
 
-        val cxStart = (width * 0.22f).toInt()
-        val cxEnd = (width * 0.78f).toInt()
-        val cyStart = (height * 0.18f).toInt()
-        val cyEnd = (height * 0.82f).toInt()
+        val cxStart = (width * if (isCroppedCard) 0.16f else 0.22f).toInt()
+        val cxEnd = (width * if (isCroppedCard) 0.84f else 0.78f).toInt()
+        val cyStart = (height * if (isCroppedCard) 0.12f else 0.18f).toInt()
+        val cyEnd = (height * if (isCroppedCard) 0.88f else 0.82f).toInt()
 
-        // Active social media viewport (ignores top app bar/status bar and bottom nav/caption chrome)
-        val vpYStart = (height * 0.12f).toInt()
-        val vpYEnd = (height * 0.78f).toInt().coerceAtLeast(vpYStart + 1)
+        // For full screen captures ignore top app bar/status bar and bottom nav chrome;
+        // for already-cropped individual feed cards inspect the full card interior.
+        val vpYStart = (height * if (isCroppedCard) 0.04f else 0.12f).toInt()
+        val vpYEnd = (height * if (isCroppedCard) 0.96f else 0.78f).toInt().coerceAtLeast(vpYStart + 1)
         val vpHeight = (vpYEnd - vpYStart).coerceAtLeast(1)
 
         for (y in 0 until height) {

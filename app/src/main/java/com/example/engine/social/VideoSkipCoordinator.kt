@@ -52,6 +52,17 @@ interface VideoSkipHost {
         reason: String,
         signature: String
     ): Boolean
+
+    /**
+     * Verifies after a short settle delay that the previously detected unsafe post/video
+     * actually moved away from the active viewport (e.g., via Accessibility card signature
+     * change or post-skip media viewport perceptual hash delta).
+     *
+     * Defaults to `true` for hosts that do not provide asynchronous post-skip inspection.
+     */
+    fun verifySkipMovedContentAway(onVerified: (Boolean) -> Unit) {
+        onVerified(true)
+    }
 }
 
 /**
@@ -79,38 +90,16 @@ object VideoSkipCoordinator {
         host: VideoSkipHost,
         onOutcome: (VideoSkipOutcome) -> Unit
     ) {
-        val isVerticalSwipeFeed = card.isVerticalVideoFeed ||
-            card.surfaceType.lowercase(Locale.US) in ExtractedFeedCard.VERTICAL_VIDEO_FEED_SURFACES
+        val surfaceLower = card.surfaceType.lowercase(Locale.US)
+        val isScrollableSocialFeed = card.isVerticalVideoFeed ||
+            card.hasScrollableVideoContainer ||
+            surfaceLower in ExtractedFeedCard.VERTICAL_VIDEO_FEED_SURFACES ||
+            surfaceLower == "feed" ||
+            surfaceLower == "explore_recommendations" ||
+            surfaceLower == "video_recommendations"
 
-        if (isVerticalSwipeFeed) {
-            // Step 1: Prefer supported Accessibility node scroll forward
-            if (host.tryScrollForwardOnVideoContainer()) {
-                onOutcome(VideoSkipOutcome.SKIPPED_VIA_NODE_SCROLL)
-                return
-            }
-
-            // Step 2: Verified Accessibility swipe-up gesture
-            var callbackInvoked = false
-            val dispatched = host.dispatchVerifiedSwipeUpGesture { completed ->
-                if (callbackInvoked) return@dispatchVerifiedSwipeUpGesture
-                callbackInvoked = true
-                if (completed) {
-                    onOutcome(VideoSkipOutcome.SKIPPED_VIA_GESTURE)
-                } else {
-                    val concealed = host.showConcealmentOverlayFallback(
-                        platformName = platformName,
-                        reason = reason,
-                        signature = signature
-                    )
-                    onOutcome(
-                        if (concealed) VideoSkipOutcome.CONCEALED_VIA_OVERLAY_FALLBACK
-                        else VideoSkipOutcome.FAILED
-                    )
-                }
-            }
-
-            if (!dispatched && !callbackInvoked) {
-                callbackInvoked = true
+        if (isScrollableSocialFeed) {
+            fun concealFallback() {
                 val concealed = host.showConcealmentOverlayFallback(
                     platformName = platformName,
                     reason = reason,
@@ -121,15 +110,52 @@ object VideoSkipCoordinator {
                     else VideoSkipOutcome.FAILED
                 )
             }
+
+            fun attemptVerifiedSwipeUp() {
+                var callbackInvoked = false
+                val dispatched = host.dispatchVerifiedSwipeUpGesture { completed ->
+                    if (callbackInvoked) return@dispatchVerifiedSwipeUpGesture
+                    callbackInvoked = true
+                    if (completed) {
+                        host.verifySkipMovedContentAway { moved ->
+                            if (moved) {
+                                onOutcome(VideoSkipOutcome.SKIPPED_VIA_GESTURE)
+                            } else {
+                                // Swipe gesture finished, yet the unsafe item remained visible -> conceal immediately
+                                concealFallback()
+                            }
+                        }
+                    } else {
+                        concealFallback()
+                    }
+                }
+
+                if (!dispatched && !callbackInvoked) {
+                    callbackInvoked = true
+                    concealFallback()
+                }
+            }
+
+            // Step 1: Prefer supported Accessibility node scroll forward AND verify the card actually moved
+            if (host.tryScrollForwardOnVideoContainer()) {
+                host.verifySkipMovedContentAway { moved ->
+                    if (moved) {
+                        onOutcome(VideoSkipOutcome.SKIPPED_VIA_NODE_SCROLL)
+                    } else {
+                        // Node scroll returned true but Litho/Reels did not advance -> escalate to swipe-up
+                        attemptVerifiedSwipeUp()
+                    }
+                }
+                return
+            }
+
+            // Step 2: Verified Accessibility swipe-up gesture with post-skip confirmation
+            attemptVerifiedSwipeUp()
             return
         }
 
-        // Non-vertical video player / detail view / profile video: exit cleanly via Back
-        if (host.tryNavigateBack()) {
-            onOutcome(VideoSkipOutcome.EXITED_VIA_BACK)
-            return
-        }
-
+        // Non-scrollable standalone player / detail screen: NEVER use routine GLOBAL_ACTION_BACK
+        // or GLOBAL_ACTION_HOME; conceal cleanly in-app without closing the social-media app.
         val concealed = host.showConcealmentOverlayFallback(
             platformName = platformName,
             reason = reason,
@@ -152,7 +178,7 @@ object VideoSkipCoordinator {
         var visited = 0
         var fallbackScrollable: AccessibilityNodeInfo? = null
 
-        while (queue.isNotEmpty() && visited < 80) {
+        while (queue.isNotEmpty() && visited < 160) {
             val (node, depth) = queue.removeFirst()
             visited++
 
@@ -163,23 +189,30 @@ object VideoSkipCoordinator {
                 if (supportsForward) {
                     val viewId = node.viewIdResourceName?.lowercase(Locale.US).orEmpty()
                     val className = node.className?.toString()?.lowercase(Locale.US).orEmpty()
-                    val isVideoPager = viewId.contains("clips") ||
-                        viewId.contains("reel") ||
-                        viewId.contains("short") ||
-                        viewId.contains("video") ||
-                        viewId.contains("spotlight") ||
-                        className.contains("viewpager")
-                    if (isVideoPager) {
-                        return node
-                    }
-                    if (fallbackScrollable == null && className.contains("recyclerview")) {
-                        fallbackScrollable = node
+                    val isHorizontalTray = viewId.contains("tray") ||
+                        viewId.contains("stories_bar") ||
+                        viewId.contains("story_ring")
+                    if (!isHorizontalTray) {
+                        val isVideoPager = viewId.contains("clips") ||
+                            viewId.contains("reel") ||
+                            viewId.contains("short") ||
+                            viewId.contains("video") ||
+                            viewId.contains("spotlight") ||
+                            className.contains("viewpager")
+                        if (isVideoPager) {
+                            return node
+                        }
+                        if (fallbackScrollable == null &&
+                            (className.contains("recyclerview") || className.contains("listview") || viewId.contains("litho"))
+                        ) {
+                            fallbackScrollable = node
+                        }
                     }
                 }
             }
 
-            if (depth < 10) {
-                val count = node.childCount.coerceAtMost(18)
+            if (depth < 16) {
+                val count = node.childCount.coerceAtMost(24)
                 for (i in 0 until count) {
                     runCatching { node.getChild(i) }.getOrNull()?.let { queue.add(it to (depth + 1)) }
                 }

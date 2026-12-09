@@ -17,6 +17,7 @@ import com.example.engine.FilterMatchResult
 import com.example.engine.ai.OnDeviceVisionAnalyzer
 import com.example.engine.ai.VisionRuntimeState
 import com.example.engine.protection.MasterProtectionHeadline
+import com.example.engine.protection.OnboardingSessionGuard
 import com.example.engine.protection.PermissionStep
 import com.example.engine.protection.ProtectionCooldownEvaluation
 import com.example.engine.protection.ProtectionCooldownManager
@@ -26,6 +27,7 @@ import com.example.engine.protection.RepairAction
 import com.example.engine.protection.UnifiedProtectionStatus
 import com.example.service.AegisAccessibilityService
 import com.example.service.AegisVpnService
+import com.example.service.BatterySurvivalStatus
 import com.example.service.SystemGuardChecker
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -178,8 +180,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private val deviceAdminActiveFlow = MutableStateFlow(
         SystemGuardChecker.isDeviceAdminActive(application)
     )
-    private val batteryIgnoredFlow = MutableStateFlow(
-        SystemGuardChecker.isBatteryOptimizationIgnored(application)
+    private val batteryStatusFlow = MutableStateFlow(
+        SystemGuardChecker.inspectBatterySurvivalStatus(application)
     )
     private val setupWizardVisibleFlow = MutableStateFlow(false)
     private val setupPausedFlow = MutableStateFlow(false)
@@ -260,14 +262,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         accessibilitySettingFlow,
         AegisAccessibilityService.isConnected,
         deviceAdminActiveFlow,
-        batteryIgnoredFlow
-    ) { notif, accSetting, accConn, admin, battery ->
+        batteryStatusFlow
+    ) { notif, accSetting, accConn, admin, batteryStatus ->
         PermissionStateBundle(
             notificationGranted = notif,
             accessibilitySettingEnabled = accSetting || accConn,
             accessibilityConnected = accConn,
             deviceAdminActive = admin,
-            batteryIgnored = battery
+            batteryStatus = batteryStatus
         )
     }
 
@@ -318,7 +320,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             accessibilitySettingEnabled = perms.accessibilitySettingEnabled,
             accessibilityServiceConnected = perms.accessibilityConnected,
             deviceAdminActive = perms.deviceAdminActive,
-            batteryOptimizationIgnored = perms.batteryIgnored,
+            batteryOptimizationIgnored = perms.batteryStatus.isIgnoringBatteryOptimizations,
+            backgroundRestrictedByOs = perms.batteryStatus.isBackgroundRestricted,
+            hasAggressiveOemBatteryPolicy = perms.batteryStatus.hasAggressiveOemBatteryPolicy,
+            oemManufacturerName = perms.batteryStatus.manufacturerName,
             blockAdultSites = settings.blockAdultSites,
             blockAdultKeywords = settings.blockAdultKeywords,
             blockAdultTlds = settings.blockAdultTlds,
@@ -377,7 +382,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             isAccessibilitySettingEnabled = perms.accessibilitySettingEnabled,
             isAccessibilityConnected = perms.accessibilityConnected,
             isDeviceAdminActive = perms.deviceAdminActive,
-            isBatteryOptimizationIgnored = perms.batteryIgnored,
+            isBatteryOptimizationIgnored = perms.batteryStatus.isUnrestrictedInAndroid,
             visualAnalysisState = vpn.visualAnalysisState,
             lastVisualAnalysisError = vpn.lastVisualAnalysisError,
             visualFramesAnalyzed = vpn.visualFramesAnalyzed,
@@ -436,14 +441,19 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val accSetting = SystemGuardChecker.isAccessibilitySettingEnabledOnly(ctx)
         val accConnected = AegisAccessibilityService.isConnected.value
         val adminActive = SystemGuardChecker.isDeviceAdminActive(ctx)
-        val batteryIgnored = SystemGuardChecker.isBatteryOptimizationIgnored(ctx)
+        val batteryStatus = SystemGuardChecker.inspectBatterySurvivalStatus(ctx)
 
         notificationGrantedFlow.value = notifGranted
         vpnConsentGrantedFlow.value = vpnConsent
         accessibilitySettingFlow.value = accSetting || accConnected
         deviceAdminActiveFlow.value = adminActive
-        batteryIgnoredFlow.value = batteryIgnored
+        batteryStatusFlow.value = batteryStatus
         installedMapFlow.value = scanInstalledPlatforms()
+
+        // If user returned to Aegis Shield outside an active setup wizard, lift temporary onboarding suspension
+        if (!setupWizardVisibleFlow.value) {
+            OnboardingSessionGuard.endOnboardingSession()
+        }
 
         val nowWall = System.currentTimeMillis()
         val nowElapsed = SystemClock.elapsedRealtime()
@@ -474,7 +484,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     accSetting = accSetting || accConnected,
                     accConnected = accConnected,
                     adminActive = adminActive,
-                    batteryIgnored = batteryIgnored
+                    batteryStatus = batteryStatus
                 )
                 val plan = ProtectionStatusManager.buildValidatedActivationPlan(env)
                 val missing = ProtectionStatusManager.computeMissingPermissions(env)
@@ -500,6 +510,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (postStatus.isTotalProtectionActive) {
                     SystemGuardChecker.clearAttentionNotification(ctx)
+                }
+
+                if (allPermissionsGranted) {
+                    OnboardingSessionGuard.endOnboardingSession()
                 }
 
                 if (wizardActive && allPermissionsGranted) {
@@ -557,12 +571,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             val env = buildLiveEnvSnapshot(repository.settingsFlow.first())
             val missing = ProtectionStatusManager.computeMissingPermissions(env)
             if (missing.isEmpty()) {
+                OnboardingSessionGuard.endOnboardingSession()
                 setupWizardVisibleFlow.value = false
                 if (env.vpnConsentGranted && !AegisVpnService.isRunning.value) {
                     AegisVpnService.start(ctx)
                 }
                 showBanner("All required permissions granted")
             } else {
+                OnboardingSessionGuard.beginOnboardingSession()
                 setupWizardVisibleFlow.value = true
             }
         }
@@ -571,10 +587,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun continueCurrentWizardStep() {
         val step = uiState.value.protectionStatus.nextMissingPermission
         if (step == null) {
+            OnboardingSessionGuard.endOnboardingSession()
             setupWizardVisibleFlow.value = false
             refreshSystemGuardStatuses()
             return
         }
+        OnboardingSessionGuard.markPermissionPromptLaunched(step)
         viewModelScope.launch {
             if (step == PermissionStep.ACCESSIBILITY) {
                 repository.setAccessibilityDisclosureAccepted(true)
@@ -586,6 +604,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun pauseUnifiedSetup() {
         setupPausedFlow.value = true
         setupWizardVisibleFlow.value = false
+        OnboardingSessionGuard.endOnboardingSession()
         reconcileAndActivateAvailableSettings()
         showBanner("Setup paused — tap COMPLETE PROTECTION SETUP anytime")
     }
@@ -594,26 +613,36 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val ctx = getApplication<Application>()
         viewModelScope.launch {
             when (action) {
-                RepairAction.GRANT_NOTIFICATION ->
+                RepairAction.GRANT_NOTIFICATION -> {
+                    OnboardingSessionGuard.markPermissionPromptLaunched(PermissionStep.NOTIFICATIONS)
                     _uiCommands.emit(ProtectionUiCommand.LaunchPermissionStep(PermissionStep.NOTIFICATIONS))
-                RepairAction.GRANT_VPN ->
+                }
+                RepairAction.GRANT_VPN -> {
+                    OnboardingSessionGuard.markPermissionPromptLaunched(PermissionStep.VPN_CONSENT)
                     _uiCommands.emit(ProtectionUiCommand.LaunchPermissionStep(PermissionStep.VPN_CONSENT))
+                }
                 RepairAction.RESTART_VPN -> {
                     if (SystemGuardChecker.isVpnConsentGranted(ctx)) {
                         AegisVpnService.start(ctx)
                         showBanner("Restarting Local DNS Firewall VPN...")
                     } else {
+                        OnboardingSessionGuard.markPermissionPromptLaunched(PermissionStep.VPN_CONSENT)
                         _uiCommands.emit(ProtectionUiCommand.LaunchPermissionStep(PermissionStep.VPN_CONSENT))
                     }
                 }
                 RepairAction.ENABLE_ACCESSIBILITY, RepairAction.REBIND_ACCESSIBILITY -> {
+                    OnboardingSessionGuard.markPermissionPromptLaunched(PermissionStep.ACCESSIBILITY)
                     repository.setAccessibilityDisclosureAccepted(true)
                     _uiCommands.emit(ProtectionUiCommand.LaunchPermissionStep(PermissionStep.ACCESSIBILITY))
                 }
-                RepairAction.ENABLE_DEVICE_ADMIN ->
+                RepairAction.ENABLE_DEVICE_ADMIN -> {
+                    OnboardingSessionGuard.markPermissionPromptLaunched(PermissionStep.DEVICE_ADMIN)
                     _uiCommands.emit(ProtectionUiCommand.LaunchPermissionStep(PermissionStep.DEVICE_ADMIN))
-                RepairAction.IGNORE_BATTERY_OPTIMIZATION ->
+                }
+                RepairAction.IGNORE_BATTERY_OPTIMIZATION -> {
+                    OnboardingSessionGuard.markPermissionPromptLaunched(PermissionStep.BATTERY_OPTIMIZATION)
                     _uiCommands.emit(ProtectionUiCommand.LaunchPermissionStep(PermissionStep.BATTERY_OPTIMIZATION))
+                }
                 RepairAction.ENABLE_PROTECTION_SETTINGS -> {
                     reconcileAndActivateAvailableSettingsInternal()
                     showBanner("Protection settings verified and re-enabled")
@@ -624,8 +653,27 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onPermissionStepCallback(step: PermissionStep, grantedHint: Boolean? = null) {
         val ctx = getApplication<Application>()
-        if (step == PermissionStep.VPN_CONSENT && grantedHint == true && SystemGuardChecker.isVpnConsentGranted(ctx)) {
-            AegisVpnService.start(ctx)
+        when (step) {
+            PermissionStep.VPN_CONSENT -> {
+                if (grantedHint == true && SystemGuardChecker.isVpnConsentGranted(ctx)) {
+                    AegisVpnService.start(ctx)
+                }
+            }
+            PermissionStep.BATTERY_OPTIMIZATION -> {
+                val realBattery = SystemGuardChecker.inspectBatterySurvivalStatus(ctx)
+                if (!realBattery.isUnrestrictedInAndroid) {
+                    val explanation = when {
+                        realBattery.isBackgroundRestricted ->
+                            "Background execution is still restricted by ${realBattery.displayManufacturerLabel}. Set Battery to Unrestricted in App Settings."
+                        realBattery.hasAggressiveOemBatteryPolicy ->
+                            "Battery exemption not granted yet. On ${realBattery.displayManufacturerLabel} devices, allow Unrestricted battery / Auto-start in system settings."
+                        else ->
+                            "Battery optimization is still enabled — allow Unrestricted battery for reliable background protection."
+                    }
+                    showBanner(explanation)
+                }
+            }
+            else -> Unit
         }
         refreshSystemGuardStatuses()
     }
@@ -714,7 +762,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         accSetting: Boolean = accessibilitySettingFlow.value,
         accConnected: Boolean = AegisAccessibilityService.isConnected.value,
         adminActive: Boolean = deviceAdminActiveFlow.value,
-        batteryIgnored: Boolean = batteryIgnoredFlow.value
+        batteryStatus: BatterySurvivalStatus = batteryStatusFlow.value
     ): ProtectionEnvironmentSnapshot {
         return ProtectionEnvironmentSnapshot(
             totalProtectionEnabled = settings.totalProtectionEnabled,
@@ -730,7 +778,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             accessibilitySettingEnabled = accSetting || accConnected,
             accessibilityServiceConnected = accConnected,
             deviceAdminActive = adminActive,
-            batteryOptimizationIgnored = batteryIgnored,
+            batteryOptimizationIgnored = batteryStatus.isIgnoringBatteryOptimizations,
+            backgroundRestrictedByOs = batteryStatus.isBackgroundRestricted,
+            hasAggressiveOemBatteryPolicy = batteryStatus.hasAggressiveOemBatteryPolicy,
+            oemManufacturerName = batteryStatus.manufacturerName,
             blockAdultSites = settings.blockAdultSites,
             blockAdultKeywords = settings.blockAdultKeywords,
             blockAdultTlds = settings.blockAdultTlds,
@@ -965,7 +1016,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val accessibilitySettingEnabled: Boolean,
         val accessibilityConnected: Boolean,
         val deviceAdminActive: Boolean,
-        val batteryIgnored: Boolean
+        val batteryStatus: BatterySurvivalStatus
     )
 
     private data class UiExtrasBundle(
