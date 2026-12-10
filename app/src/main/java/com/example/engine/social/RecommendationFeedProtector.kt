@@ -435,8 +435,8 @@ object RecommendationFeedProtector {
             )
         }
 
-        // Aggregate distinct frames across moving video streams (Instagram Reels, Facebook Reels/Watch,
-        // TikTok, YouTube Shorts, Spotlight) when the offline NSFW CNN produced scores.
+        // Aggregate distinct frames + pose/motion across moving video streams (Instagram Reels,
+        // Facebook Reels/Watch, TikTok, YouTube Shorts, Spotlight) when offline NSFW CNN produced scores.
         val resolvedMultiFrame = multiFrameEvidenceOverride ?: if (
             visualSignals?.nsfwScores != null &&
             (card.isVideoSurface() || card.isSupportedSocialFeedSurface())
@@ -446,7 +446,8 @@ object RecommendationFeedProtector {
                 surfaceType = card.surfaceType,
                 frameHash = frameHash,
                 scores = visualSignals.nsfwScores,
-                nowMs = nowMs
+                nowMs = nowMs,
+                poseFraming = visualSignals.poseFraming
             )
         } else {
             null
@@ -463,6 +464,7 @@ object RecommendationFeedProtector {
                 imageLabels = visualSignals?.imageLabels.orEmpty(),
                 visualFeatures = visualSignals?.visualFeatures,
                 nsfwScores = visualSignals?.nsfwScores,
+                poseFraming = visualSignals?.poseFraming,
                 multiFrameEvidence = resolvedMultiFrame,
                 urls = card.urls,
                 isSponsoredOrRecommended = card.isSponsoredOrRecommended,

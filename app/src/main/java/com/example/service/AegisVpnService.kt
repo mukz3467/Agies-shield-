@@ -22,6 +22,7 @@ import com.example.data.local.ShieldLayers
 import com.example.data.model.DnsProvider
 import com.example.data.repository.AegisRepository
 import com.example.engine.ContentFilterEngine
+import com.example.engine.protection.NetworkBypassMonitor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,6 +61,15 @@ class AegisVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         repository = AegisRepository.getInstance(applicationContext)
+        NetworkBypassMonitor.startMonitoring(applicationContext)
+    }
+
+    private fun refreshAlwaysOnAndLockdownStatus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val alwaysOn = runCatching { isAlwaysOn }.getOrDefault(false)
+            val lockdown = runCatching { isLockdownEnabled }.getOrDefault(false)
+            NetworkBypassMonitor.updateAlwaysOnAndLockdownStatus(alwaysOn, lockdown)
+        }
     }
 
     private fun registerNetworkSwitchCallback() {
@@ -73,10 +83,12 @@ class AegisVpnService : VpnService() {
             override fun onAvailable(network: Network) {
                 // Rebind VPN to current system default network seamlessly on Wi-Fi <-> 4G/5G switch
                 runCatching { setUnderlyingNetworks(null) }
+                NetworkBypassMonitor.refreshNow(applicationContext)
             }
 
             override fun onLost(network: Network) {
                 runCatching { setUnderlyingNetworks(null) }
+                NetworkBypassMonitor.refreshNow(applicationContext)
             }
         }
         runCatching {
@@ -170,8 +182,11 @@ class AegisVpnService : VpnService() {
                 _isInterfaceEstablished.value = true
                 _dnsOperational.value = true
                 _lastVpnError.value = null
+                _lastVpnRevokedExternally.value = false
                 _isRunning.value = true
+                refreshAlwaysOnAndLockdownStatus()
                 registerNetworkSwitchCallback()
+                NetworkBypassMonitor.refreshNow(applicationContext)
                 SystemGuardChecker.clearAttentionNotification(applicationContext)
                 repository.setVpnDesiredActive(true)
 
@@ -284,7 +299,7 @@ class AegisVpnService : VpnService() {
         }
     }
 
-    private fun stopFirewall() {
+    private fun stopFirewall(clearDesiredActive: Boolean = true) {
         unregisterNetworkSwitchCallback()
         runCatching { tunInterface?.close() }
         tunInterface = null
@@ -293,8 +308,11 @@ class AegisVpnService : VpnService() {
         _isStarting.value = false
         _isInterfaceEstablished.value = false
         _isRunning.value = false
-        serviceScope.launch {
-            repository.setVpnDesiredActive(false)
+        NetworkBypassMonitor.refreshNow(applicationContext)
+        if (clearDesiredActive) {
+            serviceScope.launch {
+                repository.setVpnDesiredActive(false)
+            }
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -343,17 +361,36 @@ class AegisVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        _lastVpnError.value = "VPN connection revoked externally in Android Settings"
+        _lastVpnRevokedExternally.value = true
         _dnsOperational.value = false
         _isInterfaceEstablished.value = false
         _isStarting.value = false
-        if (ContentFilterEngine.isTotalProtectionArmed()) {
+        val netState = NetworkBypassMonitor.refreshNow(applicationContext)
+        val reason = if (netState.externalVpnConflictActive) {
+            "Another VPN replaced Aegis DNS Firewall — protection degraded until external VPN is disconnected."
+        } else {
+            "VPN connection revoked externally in Android Settings"
+        }
+        _lastVpnError.value = reason
+        val preserveDesiredActive = ContentFilterEngine.isTotalProtectionArmed() ||
+            ContentFilterEngine.isPermanentLockArmed()
+        if (preserveDesiredActive) {
             SystemGuardChecker.notifyProtectionNeedsAttention(
                 applicationContext,
-                "DNS Firewall VPN was disconnected. Tap to restore Total Protection."
+                reason
             )
+            serviceScope.launch {
+                repository.recordBlockedEvent(
+                    platformKey = "network_bypass",
+                    platformName = "VPN & Network Guard",
+                    layer = ShieldLayers.NETWORK_BYPASS_GUARD,
+                    matchedRule = reason
+                )
+            }
         }
-        stopFirewall()
+        // CRITICAL: Preserve vpnDesiredActive when revoked externally while Total Protection is armed
+        // so boot/reconnect auto-recovery knows to restore Aegis DNS Firewall!
+        stopFirewall(clearDesiredActive = !preserveDesiredActive)
         super.onRevoke()
     }
 
@@ -412,6 +449,9 @@ class AegisVpnService : VpnService() {
 
         private val _lastVpnError = MutableStateFlow<String?>(null)
         val lastVpnError: StateFlow<String?> = _lastVpnError.asStateFlow()
+
+        private val _lastVpnRevokedExternally = MutableStateFlow(false)
+        val lastVpnRevokedExternally: StateFlow<Boolean> = _lastVpnRevokedExternally.asStateFlow()
 
         private val _dnsRequestsReceived = MutableStateFlow(0L)
         val dnsRequestsReceived: StateFlow<Long> = _dnsRequestsReceived.asStateFlow()
@@ -480,6 +520,7 @@ class AegisVpnService : VpnService() {
             _isRunning.value = false
             _dnsOperational.value = true
             _lastVpnError.value = null
+            _lastVpnRevokedExternally.value = false
             _dnsRequestsReceived.value = 0L
             _dnsRequestsBlocked.value = 0L
             _dnsRequestsForwarded.value = 0L

@@ -4,8 +4,10 @@ import com.example.engine.ContentFilterEngine
 import com.example.engine.GlobalMultilingualRules
 import com.example.engine.ai.AiClassificationInput
 import com.example.engine.ai.ContentRiskLevel
+import com.example.engine.ai.NsfwModelScores
 import com.example.engine.ai.OnDeviceContentClassifier
 import com.example.engine.ai.OnDeviceVisualSignals
+import com.example.engine.ai.PoseFramingSignals
 import com.example.engine.ai.VisualFrameFeatures
 import com.example.engine.social.ExtractedFeedCard
 import com.example.engine.social.FeedProtectionAction
@@ -174,21 +176,30 @@ class GlobalMultilingualProtectionUnitTest {
 
     @Test
     fun languageIndependentVisualAndUniversalMarkersBlockWithoutTextDictionary() {
-        // 1. ZERO text / unknown language video with high-confidence intimate visual + high exposure -> BLOCK
+        val bodyCropPose = PoseFramingSignals(
+            personDetected = true,
+            isPoseDetectorActive = true,
+            bodyFocusedFramingScore = 0.82f,
+            isHeadExcludedTorsoCrop = true,
+            torsoViewportCoverage = 0.62f
+        )
+
+        // 1. ZERO text / unknown language video with intimate apparel + body-focused framing -> BLOCK
         val silentIntimate = OnDeviceContentClassifier.classify(
             AiClassificationInput(
                 platformKey = "instagram",
                 surfaceType = "reels",
                 captionText = "", // Zero text in any language
-                imageLabels = listOf("Lingerie" to 0.84f),
+                imageLabels = listOf("Lingerie" to 0.84f, "Cleavage" to 0.76f),
                 visualFeatures = highExposureFrame(0x2468_1357_2468_1357L),
+                poseFraming = bodyCropPose,
                 strictMode = true,
                 isVideoSurface = true
             )
         )
         assertEquals(ContentRiskLevel.UNSAFE, silentIntimate.riskLevel)
 
-        // 2. Unknown language caption + universal "18+" / "🔞" / "18禁" + high exposure visual -> BLOCK
+        // 2. Unknown language caption + universal "18+" / "🔞" / "18禁" + non-skin provocative visual -> BLOCK
         val universalMarkers = listOf("🔞", "18+", "18禁", "19금")
         for (marker in universalMarkers) {
             val result = OnDeviceContentClassifier.classify(
@@ -197,6 +208,8 @@ class GlobalMultilingualProtectionUnitTest {
                     surfaceType = "for_you_video",
                     captionText = "xyzqwk $marker",
                     visualFeatures = highExposureFrame(0x369C_147A_258B_369CL),
+                    nsfwScores = NsfwModelScores(0.01f, 0.01f, 0.28f, 0.06f, 0.64f),
+                    poseFraming = bodyCropPose,
                     strictMode = true,
                     isVideoSurface = true
                 )

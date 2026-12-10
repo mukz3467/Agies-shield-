@@ -42,6 +42,7 @@ credentials = "1.5.0"
 googleid = "1.1.1"
 mlkitTextRecognition = "16.0.1"
 mlkitImageLabeling = "17.0.9"
+mlkitPoseDetection = "18.0.0-beta5"
 litert = "2.3.0"
 
 
@@ -99,6 +100,7 @@ androidx-credentials-play-services = { group = "androidx.credentials", name = "c
 googleid = { group = "com.google.android.libraries.identity.googleid", name = "googleid", version.ref = "googleid" }
 mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
 mlkit-image-labeling = { group = "com.google.mlkit", name = "image-labeling", version.ref = "mlkitImageLabeling" }
+mlkit-pose-detection = { group = "com.google.mlkit", name = "pose-detection", version.ref = "mlkitPoseDetection" }
 litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
 
 

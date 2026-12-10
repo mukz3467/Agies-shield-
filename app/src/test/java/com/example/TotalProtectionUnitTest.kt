@@ -355,12 +355,12 @@ class TotalProtectionUnitTest {
         assertEquals(ContentCategory.SUGGESTIVE, corroboratedSuggestive.category)
         assertEquals(ContentRiskLevel.SUSPICIOUS, corroboratedSuggestive.riskLevel)
 
-        // 4. Corroborated skin + suggestive visual label -> ADULT_OR_SEXUAL
+        // 4. Corroborated intimate apparel + sexualized body framing -> ADULT_OR_SEXUAL
         val corroborated = OnDeviceContentClassifier.classify(
             AiClassificationInput(
                 platformKey = "instagram",
                 captionText = "New reel",
-                imageLabels = listOf("lingerie" to 0.90f),
+                imageLabels = listOf("lingerie" to 0.90f, "cleavage" to 0.78f),
                 visualFeatures = VisualFrameFeatures(
                     skinPixelRatio = 0.44f,
                     centralSkinClusterRatio = 0.55f,

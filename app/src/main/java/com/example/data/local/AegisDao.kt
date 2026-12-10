@@ -62,4 +62,30 @@ interface AegisDao {
 
     @Query("DELETE FROM block_events")
     suspend fun clearBlockEvents()
+
+    // Incremental local saved-video scan metadata cache
+    @Query("SELECT * FROM scanned_videos WHERE mediaId = :mediaId LIMIT 1")
+    suspend fun getScannedVideoById(mediaId: Long): ScannedVideoEntity?
+
+    @Query("SELECT * FROM scanned_videos WHERE verdict = 'FLAGGED_EXPLICIT'")
+    suspend fun getFlaggedScannedVideosOnce(): List<ScannedVideoEntity>
+
+    @Query("SELECT COUNT(*) FROM scanned_videos WHERE verdict = 'FLAGGED_EXPLICIT'")
+    fun observeFlaggedVideosCount(): Flow<Int>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertScannedVideo(entity: ScannedVideoEntity)
+
+    @Query("DELETE FROM scanned_videos WHERE mediaId = :mediaId")
+    suspend fun deleteScannedVideo(mediaId: Long)
+
+    // Detected installed adult apps registry
+    @Query("SELECT * FROM detected_adult_apps")
+    suspend fun getDetectedAdultAppsOnce(): List<DetectedAdultAppEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDetectedAdultApp(entity: DetectedAdultAppEntity)
+
+    @Query("DELETE FROM detected_adult_apps WHERE packageName = :packageName")
+    suspend fun deleteDetectedAdultApp(packageName: String)
 }

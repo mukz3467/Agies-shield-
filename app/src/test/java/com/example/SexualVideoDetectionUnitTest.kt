@@ -332,7 +332,7 @@ class SexualVideoDetectionUnitTest {
         )
         val firstSignals = OnDeviceVisualSignals(
             ocrText = "",
-            imageLabels = listOf("Lingerie" to 0.90f),
+            imageLabels = listOf("Lingerie" to 0.90f, "Cleavage" to 0.78f),
             visualFeatures = highExposureVisuals(frameHash = sexualFrameHash)
         )
         val firstDecision = RecommendationFeedProtector.evaluateFeedCard(firstCard, firstSignals, strictMode = true)

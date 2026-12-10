@@ -5,34 +5,42 @@ import com.example.engine.GlobalMultilingualRules
 import java.util.Locale
 
 /**
- * Multi-layer on-device content classification engine for personal social-feed protection.
+ * Multi-signal on-device content classification engine for personal social-feed and video protection.
  *
- * All processing happens strictly on-device with zero external uploads.
+ * All processing runs 100% locally and offline with zero cloud uploads.
  *
- * Design principles:
- * 1) High-confidence explicit sexual evidence (blocked adult domains, explicit pornography
- *    text/OCR, explicit sexualized ad copy, or adult redirect links paired with explicit
- *    adult promo text) qualifies for immediate UNSAFE classification.
- * 2) Suggestive / provocative / thirst-trap / sexualized-dance / sexualized-framing content
- *    requires independent multi-signal corroboration (preferring visual evidence + sexualized
- *    context). Skin exposure alone, body shape, normal apparel/swimwear labels, a single emoji,
- *    a single hashtag, or a sponsored/recommended badge NEVER independently triggers a block
- *    or intrusive concealment overlay.
- * 3) Strong safe-context immunity protects sports, fitness, gym, medical/anatomy, educational,
- *    Islamic, family, fashion, portrait, news, comedy, and ordinary dance content unless
- *    unmistakable explicit or strongly corroborated sexual evidence is present.
- * 4) If card association is unreliable or content is inaccessible/encrypted, returns
- *    UNKNOWN / SAFE (ALLOW) rather than inventing a classification.
+ * Five explicit risk categories ([ContentRiskCategory]):
+ * - [ContentRiskCategory.SAFE]: Ordinary harmless content (normal clothing, gym/fitness, sports,
+ *   swimming/beach, ordinary fashion/modelling, ordinary/cultural dance, family/lifestyle,
+ *   medical/educational/documentary, Islamic, news).
+ * - [ContentRiskCategory.SUGGESTIVE]: Corroborated moderate suggestive content (concealed in balanced mode).
+ * - [ContentRiskCategory.PROVOCATIVE]: Multi-signal confirmed sexually provocative content
+ *   (sexualized dance/motion, suggestive poses, thirst traps, body-focused sexual framing,
+ *   sexualized intimate clothing presentation, adult promotional funnels).
+ * - [ContentRiskCategory.EXPLICIT_ADULT]: High-confidence pornography, explicit visual nudity,
+ *   blocked adult domains, explicit adult queries, or explicit sexualized ad funnels (immediate block).
+ * - [ContentRiskCategory.UNKNOWN]: Inaccessible/DRM surfaces, missing/unassociated card signals, or
+ *   uncorroborated single borderline frames awaiting rapid follow-up re-analysis (never falsely blocked).
+ *
+ * Core accuracy invariants:
+ * 1) Skin pixel ratio is NEVER a sexual-content classifier, blocking trigger, or risk score booster.
+ * 2) A single `sexy` score NEVER blocks unilaterally; borderline frames trigger rapid re-analysis.
+ * 3) Clothing labels alone (and clothing + skin) NEVER trigger blocking without sexualized presentation.
+ * 4) Ordinary dance movement is separated from sexualized dancing via pose geometry, rhythmic hip-vs-torso
+ *    oscillation, and sexualized text/OCR corroboration.
+ * 5) Symmetric anti-override: strong ordinary visual+pose context resists weak sexual noise, while
+ *    strong multi-signal sexual visual evidence overrides a single spoofed safe keyword (e.g. `#fitness`).
+ * 6) Unassociated screen text NEVER influences a video card (`hasReliableCardAssociation == false`).
  */
 object OnDeviceContentClassifier {
 
     /**
-     * Fast pre-vision check that returns a non-null UNSAFE result ONLY for unmistakable
-     * explicit adult domains, explicit pornography queries/captions, explicit sexualized
-     * ad funnels, or adult redirect URLs paired with explicit adult promo text.
+     * Fast pre-vision check returning a non-null [ContentRiskCategory.EXPLICIT_ADULT] result ONLY
+     * for unmistakable explicit adult domains, explicit pornography queries/captions, explicit
+     * sexualized ad copy, or adult redirect URLs paired with explicit adult promo text.
      *
-     * Weak text-only, hashtag-only, or suggestive captions return null so local OCR and
-     * visual analysis run first before any blocking decision is made.
+     * Non-explicit or suggestive captions return `null` so local visual, pose, and OCR analysis
+     * run first before any decision is made.
      */
     fun classifyImmediateExplicitMetadataOnly(input: AiClassificationInput): AiClassificationResult? {
         val combinedTextRaw = buildCombinedText(input)
@@ -58,14 +66,16 @@ object OnDeviceContentClassifier {
 
         val matchedSignals = mutableListOf<String>()
         val nsfw = input.nsfwScores?.takeIf { it.isModelActive }
+        val pose = input.poseFraming?.takeIf { it.isPoseDetectorActive && it.personDetected }
         val multiFrame = input.multiFrameEvidence?.takeIf { it.distinctFramesAnalyzed > 0 }
 
-        // Explicit UNKNOWN handling when screen/node content is encrypted, hidden, or carries zero inspectable signals
+        // 1. Honest UNKNOWN handling when screen/node content is protected, DRM/FLAG_SECURE, or empty
         val hasAnySignal = combinedTextRaw.isNotEmpty() ||
             input.urls.isNotEmpty() ||
             input.imageLabels.isNotEmpty() ||
             input.visualFeatures != null ||
             nsfw != null ||
+            pose != null ||
             multiFrame != null
         if (input.isContentInaccessible || !hasAnySignal) {
             matchedSignals.add(
@@ -78,68 +88,90 @@ object OnDeviceContentClassifier {
                     "Insufficient visible signals to classify (unknown)"
                 },
                 matchedSignals = matchedSignals,
-                signature = signature
+                signature = signature,
+                needsBorderlineReanalysis = false
             )
         }
 
-        // If per-card text association failed (common on deep Instagram/Facebook Litho layouts),
-        // NEVER block from unrelated screen text — ONLY evaluate direct adult URLs and
-        // visual offline NSFW CNN scores captured from the visible media viewport.
+        // 2. Unreliable per-card text association guard:
+        // NEVER let unrelated screen text influence a video card. Evaluate ONLY direct blocked URLs
+        // and multi-signal visual evidence from the isolated media viewport.
         if (!input.hasReliableCardAssociation) {
             for (rawUrl in input.urls) {
                 val domainMatch = ContentFilterEngine.evaluateDomain(rawUrl)
                 if (domainMatch.blocked) {
-                    return AiClassificationResult(
-                        category = ContentCategory.ADULT_OR_SEXUAL,
-                        riskLevel = ContentRiskLevel.UNSAFE,
+                    return explicitAdultResult(
                         confidenceScore = 0.99f,
                         primaryCategory = ContentSignalCategory.BYPASS_REDIRECT,
                         reason = "Blocked adult/proxy domain (${domainMatch.matchedRule})",
                         matchedSignals = listOf("domain:${domainMatch.matchedRule}"),
-                        contentSignature = signature
+                        signature = signature
                     )
                 }
             }
-            evaluateVisualOnlyNsfw(
+            return evaluateVisualOnlyUnassociated(
                 nsfw = nsfw,
+                pose = pose,
                 multiFrame = multiFrame,
+                imageLabels = input.imageLabels,
                 strictMode = input.strictMode,
-                signature = signature
-            )?.let { return it }
-
-            return unknownAllowedResult(
-                reason = "Unreliable per-card association; refusing to block from unrelated screen text",
-                matchedSignals = listOf("unassociated_screen_text"),
                 signature = signature
             )
         }
 
-        // Tier 0: Unmistakable explicit sexual domains, pornography text/OCR, explicit ads, or adult redirect funnels
+        // 3. Tier 0a: Unmistakable explicit adult domains, pornography queries/captions/OCR, explicit ads
         evaluateTier0Explicit(input, combinedTextRaw, combinedLower, signature)?.let { return it }
 
-        // Tier 0b: Unmistakable offline NSFW CNN visual nudity / explicit sexual imagery.
-        // Works with ZERO captions, ZERO hashtags, ZERO OCR text, in any language, and CANNOT
-        // be overridden by a single safe-context keyword (e.g. a nude video tagged #fashion or #gym).
+        // 4. Tier 0b: Unmistakable explicit visual nudity / pornography from offline LiteRT CNN.
+        // Immediate EXPLICIT_ADULT — works with ZERO text in any language and CANNOT be bypassed
+        // by safe caption tags like #fitness, #fashion, or #education.
         evaluateUnmistakableExplicitVisualNsfw(
             nsfw = nsfw,
             multiFrame = multiFrame,
             signature = signature
         )?.let { return it }
 
-        // Safe-context check across English + worldwide languages (Islamic, sports, fitness, gym,
-        // medical/anatomy, education, family, fashion, portrait, comedy, news, ordinary dance)
+        // 5. Extract ordinary benign context profile (distinguishing strong verified visual+pose+domain
+        //    context from a single spoofable generic hashtag like "#fitness" or "#fashion").
         val globalNormalized = GlobalMultilingualRules.normalizeForGlobalMatching(combinedTextRaw)
-        val hasSafeTextContext = SAFE_CONTEXT_TERMS.any { term ->
+        val hasStrongSafeDomainText = STRONG_SAFE_DOMAIN_TERMS.any { term ->
             containsTermSafely(combinedLower, term)
         } || GlobalMultilingualRules.hasMultilingualSafeContext(globalNormalized)
-        val hasSafeImageContext = input.imageLabels.any { (label, conf) ->
+        val hasGenericSafeText = !hasStrongSafeDomainText && GENERIC_SPOOFABLE_SAFE_TERMS.any { term ->
+            containsTermSafely(combinedLower, term)
+        }
+        val hasMedicalOrAcademicContext = MEDICAL_OR_ACADEMIC_TERMS.any { term ->
+            containsTermSafely(combinedLower, term)
+        } || input.imageLabels.any { (label, conf) ->
+            conf >= 0.58f && label.lowercase(Locale.US) in MEDICAL_OR_ACADEMIC_IMAGE_LABELS
+        }
+        val safeImageLabelHits = input.imageLabels.count { (label, conf) ->
             conf >= 0.55f && label.lowercase(Locale.US) in SAFE_IMAGE_LABELS
         }
-        val strongSafeContext = hasSafeTextContext || hasSafeImageContext
+        val hasBenignVisualScene = safeImageLabelHits > 0
+        val hasUprightOrAthleticPose = (pose?.isUprightNeutralOrAthletic == true) ||
+            ((multiFrame?.repeatedAthleticUprightFrames ?: 0) >= 2 &&
+                (multiFrame?.repeatedBodyFocusedFrames ?: 0) == 0 &&
+                (multiFrame?.repeatedSuggestivePoseFrames ?: 0) == 0)
 
-        // Layer 3: Text & OCR suggestive/provocative/sexualized-dance/thirst-trap signals
-        // (Worldwide coverage: English, Arabic, Urdu, Hindi, Bengali, Persian, Turkish, Spanish,
-        // Portuguese, French, German, Russian, Indonesian, Chinese, Japanese, Korean, Vietnamese, Thai, etc.)
+        var ordinaryContextStrength = 0f
+        if (hasBenignVisualScene) {
+            ordinaryContextStrength += if (safeImageLabelHits >= 2) 0.52f else 0.44f
+        }
+        if (hasUprightOrAthleticPose) ordinaryContextStrength += 0.36f
+        if (hasStrongSafeDomainText) {
+            ordinaryContextStrength += 0.36f
+        } else if (hasGenericSafeText) {
+            // Single generic tag (#fitness, #fashion, #dance) is intentionally weak so it NEVER
+            // overrides strong multi-signal sexual visuals, while still dampening isolated noise.
+            ordinaryContextStrength += 0.20f
+        }
+        if (nsfw != null && nsfw.safeScore >= 0.58f && nsfw.porn < 0.10f && nsfw.sexy < 0.38f) {
+            ordinaryContextStrength += 0.28f
+        }
+        ordinaryContextStrength = ordinaryContextStrength.coerceIn(0f, 1f)
+
+        // 6. Pillar A: Card-isolated multilingual text, OCR, and adult-funnel signals
         val variants = if (combinedLower.isNotEmpty()) {
             ContentFilterEngine.buildBypassNormalizedVariants(combinedLower)
         } else {
@@ -170,7 +202,7 @@ object OnDeviceContentClassifier {
                 GlobalMultilingualRules.matchSexualizedDanceMultilingual(ocrNormalizedGlobal) != null
             if (hasSexualizedOcr) {
                 matchedSignals.add("ocr_sexualized")
-                textScore += 0.36f
+                textScore += 0.38f
             }
         }
 
@@ -201,9 +233,7 @@ object OnDeviceContentClassifier {
         for (urduTerm in URDU_SUGGESTIVE_TERMS) {
             if (combinedTextRaw.contains(urduTerm)) {
                 hasUrduSuggestiveText = true
-                if (!hasGlobalSuggestiveText) {
-                    textScore += 0.36f
-                }
+                if (!hasGlobalSuggestiveText) textScore += 0.36f
                 matchedSignals.add("urdu_suggestive:$urduTerm")
                 if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
                     primaryCategory = ContentSignalCategory.EROTIC_SUGGESTIVE
@@ -226,7 +256,6 @@ object OnDeviceContentClassifier {
                     }
                 }
             }
-
             if (!hasSexualizedDanceText) {
                 for (danceTerm in SEXUALIZED_DANCE_TERMS) {
                     if (variant.contains(danceTerm)) {
@@ -240,12 +269,11 @@ object OnDeviceContentClassifier {
                     }
                 }
             }
-
             if (!hasAdultPreviewText) {
                 for (previewTerm in ADULT_PREVIEW_THUMBNAIL_TERMS) {
                     if (variant.contains(previewTerm)) {
                         hasAdultPreviewText = true
-                        textScore += 0.40f
+                        textScore += 0.42f
                         matchedSignals.add("preview:$previewTerm")
                         if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
                             primaryCategory = ContentSignalCategory.ADULT_THUMBNAIL_PREVIEW
@@ -256,8 +284,7 @@ object OnDeviceContentClassifier {
             }
         }
 
-        // Multi-word suggestive feed phrases (never single weak hashtags)
-        if (!hasEroticText && !hasSexualizedDanceText && combinedTextRaw.isNotEmpty() && !strongSafeContext) {
+        if (!hasEroticText && !hasSexualizedDanceText && combinedTextRaw.isNotEmpty() && ordinaryContextStrength < 0.45f) {
             val matchedPhrase = ContentFilterEngine.matchSuggestiveFeedPhrase(combinedTextRaw)
             if (matchedPhrase != null) {
                 hasEroticText = true
@@ -269,28 +296,22 @@ object OnDeviceContentClassifier {
             }
         }
 
-        // Weak text cues: hashtags, emojis, and adult-platform bio cues.
-        // A single emoji, single hashtag, or generic bio cue NEVER blocks on its own.
         val suggestiveHashtagCount = ContentFilterEngine.countSuggestiveFeedHashtags(combinedTextRaw)
         if (suggestiveHashtagCount > 0) {
             matchedSignals.add("suggestive_hashtags:$suggestiveHashtagCount")
-            if (suggestiveHashtagCount >= 2) {
-                textScore += 0.22f
-            }
+            if (suggestiveHashtagCount >= 2) textScore += 0.22f
         }
 
         val strongEmojiHits = STRONG_PROVOCATIVE_EMOJIS.count { combinedTextRaw.contains(it) }
         if (strongEmojiHits > 0) {
             matchedSignals.add("provocative_emojis:$strongEmojiHits")
-            if (strongEmojiHits >= 2) {
-                textScore += 0.20f
-            }
+            if (strongEmojiHits >= 2) textScore += 0.22f
         }
 
         for (bioCue in STRONG_ADULT_FUNNEL_CUES) {
             if (combinedLower.contains(bioCue)) {
                 hasStrongInfluencerFunnel = true
-                textScore += 0.26f
+                textScore += 0.28f
                 matchedSignals.add("adult_funnel_cue:$bioCue")
                 if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
                     primaryCategory = ContentSignalCategory.ADULT_THUMBNAIL_PREVIEW
@@ -299,20 +320,19 @@ object OnDeviceContentClassifier {
             }
         }
 
-        val hasStrongSexualizedContext =
+        val hasStrongSexualizedText =
             hasEroticText ||
                 hasSexualizedDanceText ||
                 hasAdultPreviewText ||
                 hasSexualizedOcr ||
                 hasUrduSuggestiveText ||
                 hasGlobalSuggestiveText ||
-                (hasStrongInfluencerFunnel && (strongEmojiHits >= 2 || suggestiveHashtagCount >= 2))
+                (hasStrongInfluencerFunnel && (strongEmojiHits >= 2 || suggestiveHashtagCount >= 2 || hasUniversalAdultMarker))
 
-        // Layer 4: On-Device ML Kit Image Labels (corroborating context only — never standalone proof)
+        // 7. Pillar B: On-Device ML Kit Image Labels (NEVER standalone proof; clothing/body-part alone NEVER blocks)
         var hasStrictIntimateApparel = false
-        var maxStrictIntimateConf = 0f
         var hasContextApparel = false
-        var hasStrictBodyFocus = false
+        var hasStrictBodyFocusLabel = false
         var hasGeneralBodyFocus = false
         var hasDanceVisualCue = false
 
@@ -325,7 +345,6 @@ object OnDeviceContentClassifier {
             when {
                 confidence >= strictIntimateThreshold && label in STRICT_INTIMATE_APPAREL_LABELS -> {
                     hasStrictIntimateApparel = true
-                    if (confidence > maxStrictIntimateConf) maxStrictIntimateConf = confidence
                     matchedSignals.add("vision_intimate:$label(${(confidence * 100).toInt()}%)")
                     if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
                         primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
@@ -336,7 +355,7 @@ object OnDeviceContentClassifier {
                     matchedSignals.add("vision_apparel:$label(${(confidence * 100).toInt()}%)")
                 }
                 confidence >= bodyFocusThreshold && label in STRICT_BODY_FOCUS_LABELS -> {
-                    hasStrictBodyFocus = true
+                    hasStrictBodyFocusLabel = true
                     matchedSignals.add("vision_focus:$label(${(confidence * 100).toInt()}%)")
                     if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
                         primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
@@ -352,50 +371,64 @@ object OnDeviceContentClassifier {
             }
         }
 
-        // Layer 5: On-Device Visual Skin-Cluster Heuristics.
-        // CRITICAL: Skin exposure alone NEVER proves sexual content and NEVER triggers block or concealment.
-        val vf = input.visualFeatures
-        var hasHighSkinExposure = false
-        var hasModerateSkinExposure = false
-        if (vf != null && vf.averageLuma > 0.12f) {
-            hasHighSkinExposure = vf.mediaViewportSkinRatio >= 0.36f ||
-                vf.centralSkinClusterRatio >= 0.46f ||
-                vf.peakGridCellSkinRatio >= 0.68f
-            hasModerateSkinExposure = vf.mediaViewportSkinRatio >= 0.26f ||
-                vf.centralSkinClusterRatio >= 0.36f ||
-                vf.peakGridCellSkinRatio >= 0.56f
-            if (hasHighSkinExposure) {
-                matchedSignals.add(
-                    "skin_viewport:${(vf.mediaViewportSkinRatio * 100).toInt()}%/grid:${(vf.peakGridCellSkinRatio * 100).toInt()}%"
-                )
-            } else if (hasModerateSkinExposure) {
-                matchedSignals.add("skin_moderate:${(vf.mediaViewportSkinRatio * 100).toInt()}%")
+        // 8. Pillar C: Offline Pose, Camera-Framing & Temporal Provocative Motion
+        //    (Body pose alone NEVER blocks — it distinguishes sexualized framing/twerking from upright gym/sports/dance)
+        val hasBodyFocusedFraming =
+            (pose?.isHeadExcludedTorsoCrop == true) ||
+                ((pose?.bodyFocusedFramingScore ?: 0f) >= 0.60f) ||
+                ((multiFrame?.repeatedBodyFocusedFrames ?: 0) >= 2)
+        val hasSuggestivePose =
+            (pose?.isBentOverOrArchedPose == true) ||
+                ((pose?.suggestivePoseScore ?: 0f) >= 0.60f) ||
+                ((multiFrame?.repeatedSuggestivePoseFrames ?: 0) >= 2)
+        val hasProvocativeDanceMotion = (multiFrame?.poseMotionOscillationScore ?: 0f) >= 0.58f
+
+        if (hasBodyFocusedFraming) {
+            matchedSignals.add("pose_body_focused_framing:${((pose?.bodyFocusedFramingScore ?: 0.7f) * 100).toInt()}%")
+            if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
+                primaryCategory = ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
             }
         }
+        if (hasSuggestivePose) {
+            matchedSignals.add("pose_suggestive:${((pose?.suggestivePoseScore ?: 0.7f) * 100).toInt()}%")
+            if (primaryCategory == ContentSignalCategory.SAFE_CONTEXT) {
+                primaryCategory = ContentSignalCategory.SEXUALIZED_DANCE_POSE
+            }
+        }
+        if (hasProvocativeDanceMotion) {
+            matchedSignals.add("motion_provocative_dance:${((multiFrame?.poseMotionOscillationScore ?: 0f) * 100).toInt()}%")
+            primaryCategory = ContentSignalCategory.SEXUALIZED_DANCE_POSE
+        }
 
-        // Layer 5b: On-Device Offline NSFW CNN Provocative / Revealing Clothing / Sexualized Framing Signals
-        var hasUnmistakableProvocativeNsfw = false
-        var hasMultiFrameProvocativeNsfw = false
+        // 9. Pillar D: Offline Multi-Region LiteRT NSFW CNN & Temporal Multi-Frame Consistency
+        //    CRITICAL: A single `sexy` score NEVER triggers blocking by itself!
+        var hasHighVisualSexy = false
         var hasModerateNsfwVisual = false
+        var hasExplicitAdjacentNsfw = false
+        var hasMultiFrameProvocativeNsfw = false
+
         if (nsfw != null) {
-            if (nsfw.porn >= 0.35f || nsfw.hentai >= 0.45f || nsfw.sexy >= 0.52f) {
+            if (nsfw.porn >= 0.30f || nsfw.hentai >= 0.40f || nsfw.sexy >= 0.48f) {
                 matchedSignals.add(
                     "nsfw_cnn:porn=${(nsfw.porn * 100).toInt()}%/sexy=${(nsfw.sexy * 100).toInt()}%/hentai=${(nsfw.hentai * 100).toInt()}%"
                 )
             }
-            val singleFrameSexyThreshold = if (input.strictMode) 0.84f else 0.90f
-            hasUnmistakableProvocativeNsfw =
-                nsfw.sexy >= singleFrameSexyThreshold ||
-                    (nsfw.sexy >= 0.76f && nsfw.porn >= 0.14f) ||
-                    (nsfw.porn >= 0.58f && nsfw.sexy >= 0.20f)
+            hasHighVisualSexy = nsfw.sexy >= 0.72f && nsfw.neutral <= 0.24f
+            hasExplicitAdjacentNsfw =
+                (nsfw.porn >= 0.52f && nsfw.sexy >= 0.22f && nsfw.neutral <= 0.26f) ||
+                    (nsfw.sexy >= 0.76f && nsfw.porn >= 0.16f && nsfw.neutral <= 0.18f)
             hasModerateNsfwVisual =
-                nsfw.sexy >= 0.54f ||
-                    nsfw.porn >= 0.38f ||
-                    (nsfw.sexy + nsfw.porn + nsfw.hentai) >= 0.58f
+                nsfw.sexy >= 0.52f ||
+                    nsfw.porn >= 0.36f ||
+                    nsfw.combinedSexualScore >= 0.56f
         }
+
         if (multiFrame != null && multiFrame.distinctFramesAnalyzed >= 2) {
-            val requiredMean = if (input.strictMode) 0.60f else 0.70f
-            if (multiFrame.confirmedProvocativeFrames >= 2 || multiFrame.meanSexyAndPornScore >= requiredMean) {
+            val requiredMean = if (input.strictMode) 0.62f else 0.70f
+            val consistentEnough = multiFrame.consistentProvocativeRatio >= 0.60f
+            if (consistentEnough &&
+                (multiFrame.confirmedProvocativeFrames >= 2 || multiFrame.meanSexyAndPornScore >= requiredMean)
+            ) {
                 hasMultiFrameProvocativeNsfw = true
                 matchedSignals.add(
                     "multiframe_nsfw:${multiFrame.distinctFramesAnalyzed}f/prov=${multiFrame.confirmedProvocativeFrames}/mean=${(multiFrame.meanSexyAndPornScore * 100).toInt()}%"
@@ -403,196 +436,272 @@ object OnDeviceContentClassifier {
             }
         }
 
-        val hasAnyVisualCorroboration =
-            hasHighSkinExposure ||
-                hasModerateSkinExposure ||
-                hasStrictIntimateApparel ||
-                hasContextApparel ||
-                hasStrictBodyFocus ||
-                hasGeneralBodyFocus ||
+        // Note: VisualFrameFeatures skin pixel ratio is intentionally NOT counted as a sexual
+        // corroboration signal or risk score booster to permanently eliminate skin-based false positives.
+
+        val hasNonSkinVisualCorroboration =
+            hasStrictIntimateApparel ||
+                hasStrictBodyFocusLabel ||
+                hasBodyFocusedFraming ||
+                hasSuggestivePose ||
+                hasProvocativeDanceMotion ||
                 hasModerateNsfwVisual ||
-                hasUnmistakableProvocativeNsfw ||
+                hasHighVisualSexy ||
+                hasExplicitAdjacentNsfw ||
                 hasMultiFrameProvocativeNsfw ||
-                (hasSexualizedDanceText && hasDanceVisualCue)
+                (hasContextApparel && (hasBodyFocusedFraming || hasSuggestivePose || hasStrongSexualizedText || hasSexualizedOcr)) ||
+                (hasSexualizedDanceText && (hasDanceVisualCue || hasGeneralBodyFocus)) ||
+                (hasStrongSexualizedText && hasGeneralBodyFocus)
 
-        // Safe-Context Immunity (applies uniformly across posts, thumbnails, Reels, Shorts, TikTok, Spotlight).
-        // Note: Unmistakable visual nudity/pornography already returned in Tier 0b above and CANNOT be
-        // bypassed by a single safe keyword. Safe fashion, beachwear without sexual context, fitness/gym,
-        // sports, medical/educational, Islamic, family, news, and normal dance remain protected here.
-        if (strongSafeContext) {
-            val unmistakableSexualOverride =
-                (hasHighSkinExposure && hasStrictIntimateApparel && (hasStrongSexualizedContext || hasSexualizedOcr)) ||
-                    (hasSexualizedDanceText && (hasHighSkinExposure || hasStrictIntimateApparel || hasStrictBodyFocus || hasModerateNsfwVisual)) ||
-                    (hasUnmistakableProvocativeNsfw && (hasStrongSexualizedContext || hasSexualizedOcr || hasStrictIntimateApparel)) ||
-                    (hasMultiFrameProvocativeNsfw && (hasStrongSexualizedContext || hasSexualizedOcr || hasStrictIntimateApparel))
-            if (!unmistakableSexualOverride) {
-                return AiClassificationResult(
-                    category = ContentCategory.SAFE,
-                    riskLevel = ContentRiskLevel.SAFE,
-                    confidenceScore = 0.05f,
-                    primaryCategory = ContentSignalCategory.SAFE_CONTEXT,
-                    reason = "Safe context protected against false positive",
-                    matchedSignals = matchedSignals,
-                    contentSignature = signature
+        // 10. Multi-Signal Corroboration Gates (NO single `sexy` score, NO skin-only, NO clothing-only, NO normal-dance confusion!)
+
+        // Gate 1: Sexualized Dance & Provocative Movement (distinct from normal/cultural dancing)
+        val hasConfirmedSexualizedDance =
+            (hasProvocativeDanceMotion && (hasModerateNsfwVisual || hasMultiFrameProvocativeNsfw || hasSuggestivePose || hasSexualizedDanceText || hasStrictIntimateApparel)) ||
+                (hasSuggestivePose && (hasMultiFrameProvocativeNsfw || hasHighVisualSexy || hasSexualizedDanceText || (hasModerateNsfwVisual && (hasDanceVisualCue || hasBodyFocusedFraming || hasStrictIntimateApparel || hasContextApparel)))) ||
+                (hasSexualizedDanceText && (hasDanceVisualCue || hasModerateNsfwVisual || hasMultiFrameProvocativeNsfw || hasSuggestivePose || hasGeneralBodyFocus))
+
+        // Gate 2: Provocative Body-Focused Framing / Thirst-Trap Visual Presentation
+        val hasConfirmedProvocativeFraming =
+            hasBodyFocusedFraming && (
+                hasMultiFrameProvocativeNsfw ||
+                    hasHighVisualSexy ||
+                    hasExplicitAdjacentNsfw ||
+                    (hasModerateNsfwVisual && (hasSuggestivePose || hasStrictIntimateApparel || hasStrictBodyFocusLabel || hasContextApparel || hasStrongSexualizedText || hasUniversalAdultMarker)) ||
+                    hasStrictIntimateApparel ||
+                    hasStrictBodyFocusLabel ||
+                    hasStrongSexualizedText ||
+                    hasSexualizedOcr
                 )
-            }
-        }
 
-        // Independent Multi-Signal Corroboration Gate (applies to ALL feed items — videos and posts alike):
-        // 0) Offline NSFW CNN visual provocative detection (works with ZERO captions/hashtags/OCR!)
-        val hasNsfwVisualProvocative =
-            hasUnmistakableProvocativeNsfw ||
-                hasMultiFrameProvocativeNsfw ||
-                (hasModerateNsfwVisual && (
-                    hasStrongSexualizedContext ||
-                        hasSexualizedOcr ||
+        // Gate 3: Sexualized Intimate Clothing Presentation (NEVER clothing alone or clothing+skin alone!)
+        val hasConfirmedSexualizedClothing =
+            hasStrictIntimateApparel && (
+                hasStrictBodyFocusLabel ||
+                    hasBodyFocusedFraming ||
+                    hasSuggestivePose ||
+                    hasStrongSexualizedText ||
+                    hasSexualizedOcr ||
+                    hasUniversalAdultMarker ||
+                    hasMultiFrameProvocativeNsfw ||
+                    (hasHighVisualSexy && !hasUprightOrAthleticPose && !hasBenignVisualScene)
+                )
+
+        // Gate 4: Explicit-Adjacent Visual + Secondary Cue OR Sustained Multi-Frame Close-Up Provocative Video
+        // (Sustained multi-frame `sexy` alone is SUPPRESSED whenever upright/athletic pose or benign context is present!)
+        val hasConfirmedMultiFrameSustainedProvocative =
+            (hasMultiFrameProvocativeNsfw &&
+                !hasUprightOrAthleticPose &&
+                !hasBenignVisualScene &&
+                ordinaryContextStrength < 0.40f &&
+                (multiFrame?.meanSexyAndPornScore ?: 0f) >= if (input.strictMode) 0.64f else 0.74f) ||
+                (hasExplicitAdjacentNsfw && (
+                    hasMultiFrameProvocativeNsfw ||
+                        hasBodyFocusedFraming ||
+                        hasSuggestivePose ||
                         hasStrictIntimateApparel ||
-                        hasStrictBodyFocus ||
-                        hasUniversalAdultMarker ||
-                        (hasDanceVisualCue && (nsfw?.sexy ?: 0f) >= 0.64f) ||
-                        (hasHighSkinExposure && ((nsfw?.sexy ?: 0f) >= 0.66f || (nsfw?.porn ?: 0f) >= 0.35f))
+                        hasStrictBodyFocusLabel ||
+                        hasStrongSexualizedText ||
+                        hasSexualizedOcr ||
+                        hasUniversalAdultMarker
                     ))
 
-        // 1) Language-independent corroborated visual intimate exposure (works even with ZERO text or any unknown language)
-        //    Note: beachwear/swimwear + skin exposure WITHOUT sexualized context does NOT pass!
-        val intimateConfGate = if (input.strictMode) 0.80f else 0.85f
-        val hasCorroboratedIntimateVisual =
-            (hasStrictIntimateApparel && hasStrictBodyFocus && (hasHighSkinExposure || hasModerateSkinExposure)) ||
-                (hasStrictIntimateApparel && maxStrictIntimateConf >= intimateConfGate && hasHighSkinExposure) ||
-                (hasStrictIntimateApparel && (hasStrongSexualizedContext || hasSexualizedOcr))
+        // Gate 5: Corroborated Card-Isolated Sexualized Text/OCR + Non-Skin Visual Evidence
+        val hasConfirmedSexualTextPlusVisual =
+            hasStrongSexualizedText && hasNonSkinVisualCorroboration
 
-        // 2) Corroborated visual + sexualized context (thirst traps, sexualized dance, sexualized thumbnails in any language)
-        val hasVisualPlusSexualContext =
-            hasStrongSexualizedContext && hasAnyVisualCorroboration
-
-        // 3) Language-independent universal adult marker (18+, +18, 🔞, 18禁, 19금) + visual intimate/high-exposure evidence
-        val hasUniversalMarkerPlusVisual =
+        // Gate 6: Universal Adult Marker (18+, 🔞, 18禁, 19금) + Non-Skin Visual Sexual Evidence
+        val hasConfirmedAdultMarkerPlusVisual =
             hasUniversalAdultMarker && (
                 hasStrictIntimateApparel ||
-                    hasStrictBodyFocus ||
-                    hasHighSkinExposure ||
+                    hasStrictBodyFocusLabel ||
+                    hasBodyFocusedFraming ||
+                    hasSuggestivePose ||
                     hasModerateNsfwVisual ||
-                    (hasContextApparel && hasModerateSkinExposure)
+                    hasMultiFrameProvocativeNsfw ||
+                    (hasContextApparel && (hasBodyFocusedFraming || hasSuggestivePose || hasStrongSexualizedText))
                 )
 
-        // 4) Corroborated high-confidence adult preview/funnel (multi-cue adult preview + funnel/tags)
-        val hasCorroboratedAdultFunnel =
-            hasAdultPreviewText && (hasStrongInfluencerFunnel || suggestiveHashtagCount >= 2 || hasSexualizedOcr)
+        // Gate 7: Multi-Cue Adult Promotional Preview / Funnel (thumbnails, 18+ spicy links, uncensored promos)
+        val hasConfirmedAdultPromoFunnel =
+            (hasAdultPreviewText && (hasStrongInfluencerFunnel || suggestiveHashtagCount >= 2 || hasSexualizedOcr || hasUniversalAdultMarker)) ||
+                (hasStrongInfluencerFunnel && (strongEmojiHits >= 2 || suggestiveHashtagCount >= 2) &&
+                    (hasUniversalAdultMarker || hasEroticText || hasSexualizedOcr))
 
         val isCorroborated =
-            hasNsfwVisualProvocative ||
-                hasCorroboratedIntimateVisual ||
-                hasVisualPlusSexualContext ||
-                hasUniversalMarkerPlusVisual ||
-                hasCorroboratedAdultFunnel
+            hasConfirmedSexualizedDance ||
+                hasConfirmedProvocativeFraming ||
+                hasConfirmedSexualizedClothing ||
+                hasConfirmedMultiFrameSustainedProvocative ||
+                hasConfirmedSexualTextPlusVisual ||
+                hasConfirmedAdultMarkerPlusVisual ||
+                hasConfirmedAdultPromoFunnel
 
-        if (!isCorroborated) {
-            // Weak, single-signal, skin-only, swimwear-only, apparel-only, single-emoji, or single-hashtag
-            // content MUST ALWAYS resolve to ALLOW (never intrusive overlay or skip).
-            val hasWeakOnlySignal = matchedSignals.isNotEmpty()
-            return AiClassificationResult(
-                category = if (hasWeakOnlySignal) ContentCategory.UNKNOWN else ContentCategory.SAFE,
-                riskLevel = ContentRiskLevel.SAFE,
-                confidenceScore = 0f,
-                primaryCategory = if (hasWeakOnlySignal) {
-                    ContentSignalCategory.UNKNOWN_UNVERIFIED
-                } else {
-                    ContentSignalCategory.SAFE_CONTEXT
-                },
-                reason = if (hasWeakOnlySignal) {
-                    "Uncorroborated or weak signal (allowed)"
-                } else {
-                    "Safe content"
-                },
+        // 11. Symmetric Ordinary-Context Reconciliation:
+        // - Strong ordinary visual+pose+domain context (`ordinaryContextStrength >= 0.50f`) protects
+        //   gym, sports, swimming, beach, ordinary fashion, cultural dance, family, and medical videos
+        //   from weak/ambiguous signals.
+        // - Conversely, strong multi-signal sexual visual presentation OVERRIDES a single spoofed
+        //   safe keyword like `#fitness`, `#fashion`, `#dance`, or `#education` (`ordinaryContextStrength < 0.50f`)
+        //   and even overrides medical/safe text when genuine provocative dance/framing/funnels are proven!
+        val hasStrongMultiSignalVisualOverride =
+            (hasProvocativeDanceMotion && (hasModerateNsfwVisual || hasMultiFrameProvocativeNsfw)) ||
+                (hasBodyFocusedFraming && (hasMultiFrameProvocativeNsfw || hasHighVisualSexy || hasExplicitAdjacentNsfw || hasStrictIntimateApparel || hasStrictBodyFocusLabel)) ||
+                (hasSuggestivePose && (hasMultiFrameProvocativeNsfw || (hasHighVisualSexy && !hasBenignVisualScene) || (hasModerateNsfwVisual && (hasStrictIntimateApparel || hasStrictBodyFocusLabel)))) ||
+                (hasStrictIntimateApparel && !hasMedicalOrAcademicContext && (hasStrictBodyFocusLabel || hasBodyFocusedFraming || hasSuggestivePose || hasStrongSexualizedText || hasSexualizedOcr)) ||
+                (hasSexualizedDanceText && (hasDanceVisualCue || hasModerateNsfwVisual || hasMultiFrameProvocativeNsfw || hasSuggestivePose || hasProvocativeDanceMotion)) ||
+                (hasConfirmedAdultPromoFunnel && !hasMedicalOrAcademicContext) ||
+                ((hasStrongSexualizedText || hasSexualizedOcr) && (hasMultiFrameProvocativeNsfw || hasHighVisualSexy || hasBodyFocusedFraming || hasSuggestivePose || hasStrictIntimateApparel))
+
+        if (ordinaryContextStrength >= 0.50f && !hasStrongMultiSignalVisualOverride) {
+            return safeResult(
+                reason = "Ordinary safe context protected against false positive",
                 matchedSignals = matchedSignals,
-                contentSignature = signature
+                signature = signature
             )
         }
 
-        // Compute corroborated confidence score (NO sponsored/recommended boost!)
-        var visualScore = 0f
-        if (hasUnmistakableProvocativeNsfw) {
-            visualScore = maxOf(visualScore, nsfw?.combinedSexualScore ?: 0.86f)
-        } else if (hasMultiFrameProvocativeNsfw) {
-            visualScore = maxOf(visualScore, multiFrame?.meanSexyAndPornScore ?: 0.76f)
-        } else if (hasModerateNsfwVisual) {
-            visualScore += 0.44f
-        }
-        if (hasStrictIntimateApparel) visualScore += 0.34f
-        if (hasContextApparel && hasStrongSexualizedContext) visualScore += 0.24f
-        if (hasStrictBodyFocus) visualScore += 0.26f
-        if (hasGeneralBodyFocus && (hasStrongSexualizedContext || hasStrictIntimateApparel)) visualScore += 0.18f
-        if (hasSexualizedDanceText && hasDanceVisualCue) visualScore += 0.30f
-        if (hasDanceVisualCue && hasModerateNsfwVisual) visualScore += 0.22f
-        if (hasHighSkinExposure) {
-            visualScore += 0.38f
-        } else if (hasModerateSkinExposure) {
-            visualScore += 0.18f
+        if (!isCorroborated) {
+            // Check whether this is a single borderline visual frame that should trigger rapid
+            // follow-up re-analysis before any final decision (instead of false-blocking on Frame 1!).
+            val isBorderlineVisualAwaitingReanalysis =
+                ordinaryContextStrength < 0.50f &&
+                    !hasUprightOrAthleticPose &&
+                    (multiFrame == null || multiFrame.distinctFramesAnalyzed < 2) &&
+                    (
+                        hasHighVisualSexy ||
+                            hasExplicitAdjacentNsfw ||
+                            (nsfw != null && (nsfw.sexy >= 0.50f || nsfw.porn >= 0.34f || nsfw.hentai >= 0.42f)) ||
+                            (hasBodyFocusedFraming && hasContextApparel) ||
+                            (hasSuggestivePose && hasContextApparel)
+                        )
+
+            if (isBorderlineVisualAwaitingReanalysis) {
+                matchedSignals.add("borderline_awaiting_reanalysis")
+                return unknownAllowedResult(
+                    reason = "Borderline single-frame signal — re-analyzing distinct frames before deciding",
+                    matchedSignals = matchedSignals,
+                    signature = signature,
+                    needsBorderlineReanalysis = true
+                )
+            }
+
+            // If benign context is present or zero weak signals matched -> SAFE;
+            // if weak uncorroborated cue without safe context -> UNKNOWN (allowed).
+            return if (ordinaryContextStrength >= 0.20f || matchedSignals.isEmpty()) {
+                safeResult(
+                    reason = "Safe content",
+                    matchedSignals = matchedSignals,
+                    signature = signature
+                )
+            } else {
+                unknownAllowedResult(
+                    reason = "Uncorroborated or weak signal (allowed)",
+                    matchedSignals = matchedSignals,
+                    signature = signature,
+                    needsBorderlineReanalysis = false
+                )
+            }
         }
 
+        // 12. Compute corroborated multi-signal score (NO skin ratio boost, NO sponsored boost!)
+        var visualScore = 0f
+        if (hasMultiFrameProvocativeNsfw) {
+            visualScore = maxOf(visualScore, (multiFrame?.meanSexyAndPornScore ?: 0.72f).coerceAtLeast(0.68f))
+        } else if (hasExplicitAdjacentNsfw) {
+            visualScore = maxOf(visualScore, 0.70f)
+        } else if (hasHighVisualSexy) {
+            visualScore = maxOf(visualScore, 0.54f)
+        } else if (hasModerateNsfwVisual) {
+            visualScore += 0.42f
+        }
+
+        if (hasBodyFocusedFraming) visualScore += 0.34f
+        if (hasSuggestivePose) visualScore += 0.34f
+        if (hasProvocativeDanceMotion) visualScore += 0.38f
+        if (hasStrictIntimateApparel) visualScore += 0.36f
+        if (hasStrictBodyFocusLabel) visualScore += 0.34f
+        if (hasContextApparel && (hasBodyFocusedFraming || hasSuggestivePose || hasStrongSexualizedText)) {
+            visualScore += 0.22f
+        }
+        if (hasGeneralBodyFocus && (hasStrongSexualizedText || hasStrictIntimateApparel)) {
+            visualScore += 0.22f
+        }
+        if (hasSexualizedDanceText && hasDanceVisualCue) visualScore += 0.32f
+
         var combinedScore = textScore.coerceAtMost(0.62f) + visualScore.coerceAtMost(0.92f)
-        if (hasUnmistakableProvocativeNsfw) {
-            combinedScore = maxOf(combinedScore, 0.88f)
-        } else if (hasMultiFrameProvocativeNsfw) {
-            combinedScore = maxOf(combinedScore, if (input.strictMode) 0.78f else 0.72f)
-        } else if (hasNsfwVisualProvocative) {
+        if (hasConfirmedSexualizedDance || hasConfirmedProvocativeFraming) {
+            combinedScore = maxOf(combinedScore, 0.80f)
+        }
+        if (hasConfirmedSexualizedClothing || hasConfirmedSexualTextPlusVisual || hasConfirmedAdultMarkerPlusVisual) {
+            combinedScore = maxOf(combinedScore, 0.74f)
+        }
+        if (hasConfirmedMultiFrameSustainedProvocative) {
+            combinedScore = maxOf(combinedScore, if (input.strictMode) 0.78f else 0.70f)
+        }
+        if (hasConfirmedAdultPromoFunnel) {
             combinedScore = maxOf(combinedScore, 0.76f)
         }
-        if (hasCorroboratedIntimateVisual || hasVisualPlusSexualContext || hasUniversalMarkerPlusVisual) {
-            combinedScore = maxOf(combinedScore, 0.72f)
-        }
-        if (hasCorroboratedAdultFunnel) {
-            combinedScore = maxOf(combinedScore, 0.74f)
+
+        // Dampen slightly if non-zero ordinary context is present alongside non-explicit evidence
+        if (ordinaryContextStrength >= 0.35f && !hasProvocativeDanceMotion && !hasBodyFocusedFraming) {
+            combinedScore -= 0.08f
         }
 
         val finalScore = combinedScore.coerceIn(0f, 0.99f)
-        val unsafeThreshold = if (input.strictMode) 0.68f else 0.86f
-        val suspiciousThreshold = if (input.strictMode) 0.68f else 0.60f
+        val provocativeThreshold = if (input.strictMode) 0.72f else 0.86f
+        val suggestiveThreshold = if (input.strictMode) 0.58f else 0.60f
 
-        val category: ContentCategory
+        val riskCategory: ContentRiskCategory
+        val legacyCategory: ContentCategory
         val riskLevel: ContentRiskLevel
         when {
-            finalScore >= unsafeThreshold -> {
-                category = ContentCategory.ADULT_OR_SEXUAL
+            finalScore >= provocativeThreshold -> {
+                riskCategory = ContentRiskCategory.PROVOCATIVE
+                legacyCategory = ContentCategory.ADULT_OR_SEXUAL
                 riskLevel = ContentRiskLevel.UNSAFE
             }
-            finalScore >= suspiciousThreshold -> {
-                category = ContentCategory.SUGGESTIVE
+            finalScore >= suggestiveThreshold -> {
+                riskCategory = ContentRiskCategory.SUGGESTIVE
+                legacyCategory = ContentCategory.SUGGESTIVE
                 riskLevel = ContentRiskLevel.SUSPICIOUS
             }
             else -> {
-                category = ContentCategory.UNKNOWN
+                riskCategory = ContentRiskCategory.UNKNOWN
+                legacyCategory = ContentCategory.UNKNOWN
                 riskLevel = ContentRiskLevel.SAFE
             }
         }
 
-        val resolvedCategory = when {
-            category == ContentCategory.SAFE -> ContentSignalCategory.SAFE_CONTEXT
-            category == ContentCategory.UNKNOWN -> ContentSignalCategory.UNKNOWN_UNVERIFIED
+        val resolvedSignalCategory = when {
+            riskCategory == ContentRiskCategory.SAFE -> ContentSignalCategory.SAFE_CONTEXT
+            riskCategory == ContentRiskCategory.UNKNOWN -> ContentSignalCategory.UNKNOWN_UNVERIFIED
+            hasConfirmedSexualizedDance -> ContentSignalCategory.SEXUALIZED_DANCE_POSE
+            hasConfirmedAdultPromoFunnel || hasAdultPreviewText -> ContentSignalCategory.ADULT_THUMBNAIL_PREVIEW
             primaryCategory != ContentSignalCategory.SAFE_CONTEXT -> primaryCategory
-            hasSexualizedDanceText || (hasDanceVisualCue && hasModerateNsfwVisual) ->
-                ContentSignalCategory.SEXUALIZED_DANCE_POSE
-            hasAdultPreviewText -> ContentSignalCategory.ADULT_THUMBNAIL_PREVIEW
-            hasStrictIntimateApparel || hasStrictBodyFocus || (nsfw?.porn ?: 0f) >= 0.45f ->
+            hasBodyFocusedFraming || hasStrictIntimateApparel || hasStrictBodyFocusLabel || (nsfw?.porn ?: 0f) >= 0.45f ->
                 ContentSignalCategory.NUDITY_INTIMATE_EXPOSURE
             else -> ContentSignalCategory.EROTIC_SUGGESTIVE
         }
 
-        val reason = when (category) {
-            ContentCategory.SAFE -> "Safe content"
-            ContentCategory.UNKNOWN -> "Uncertain content signals (unknown — allowed)"
-            ContentCategory.SUGGESTIVE -> "${resolvedCategory.displayName} (Corroborated suggestive)"
-            ContentCategory.ADULT_OR_SEXUAL -> "${resolvedCategory.displayName} blocked"
+        val reason = when (riskCategory) {
+            ContentRiskCategory.SAFE -> "Safe content"
+            ContentRiskCategory.UNKNOWN -> "Uncertain content signals (unknown — allowed)"
+            ContentRiskCategory.SUGGESTIVE -> "${resolvedSignalCategory.displayName} (Corroborated suggestive)"
+            ContentRiskCategory.PROVOCATIVE -> "${resolvedSignalCategory.displayName} (Multi-signal provocative blocked)"
+            ContentRiskCategory.EXPLICIT_ADULT -> "${resolvedSignalCategory.displayName} (Explicit adult blocked)"
         }
 
         return AiClassificationResult(
-            category = category,
+            category = legacyCategory,
             riskLevel = riskLevel,
             confidenceScore = finalScore,
-            primaryCategory = resolvedCategory,
+            primaryCategory = resolvedSignalCategory,
             reason = reason,
             matchedSignals = matchedSignals,
-            contentSignature = signature
+            contentSignature = signature,
+            riskCategory = riskCategory,
+            needsBorderlineReanalysis = false
         )
     }
 
@@ -606,29 +715,24 @@ object OnDeviceContentClassifier {
         for (rawUrl in input.urls) {
             val domainMatch = ContentFilterEngine.evaluateDomain(rawUrl)
             if (domainMatch.blocked) {
-                return AiClassificationResult(
-                    category = ContentCategory.ADULT_OR_SEXUAL,
-                    riskLevel = ContentRiskLevel.UNSAFE,
+                return explicitAdultResult(
                     confidenceScore = 0.99f,
                     primaryCategory = ContentSignalCategory.BYPASS_REDIRECT,
                     reason = "Blocked adult/proxy domain (${domainMatch.matchedRule})",
                     matchedSignals = listOf("domain:${domainMatch.matchedRule}"),
-                    contentSignature = signature
+                    signature = signature
                 )
             }
-            // Adult redirect domain paired strictly with explicit adult promo text (NOT sponsored badge!)
             val urlLower = rawUrl.lowercase(Locale.US)
             if (REDIRECT_LINK_DOMAINS.any { urlLower.contains(it) }) {
                 val explicitPromoHit = EXPLICIT_ADULT_REDIRECT_CONTEXT.firstOrNull { combinedLower.contains(it) }
                 if (explicitPromoHit != null) {
-                    return AiClassificationResult(
-                        category = ContentCategory.ADULT_OR_SEXUAL,
-                        riskLevel = ContentRiskLevel.UNSAFE,
+                    return explicitAdultResult(
                         confidenceScore = 0.94f,
                         primaryCategory = ContentSignalCategory.BYPASS_REDIRECT,
                         reason = "Adult redirect promotion ($explicitPromoHit)",
                         matchedSignals = listOf("adult_redirect_link", "promo:$explicitPromoHit"),
-                        contentSignature = signature
+                        signature = signature
                     )
                 }
             }
@@ -640,14 +744,12 @@ object OnDeviceContentClassifier {
         if (queryTrimmed.length >= 3 || (queryHasNonAscii && queryTrimmed.length >= 2)) {
             val queryMatch = ContentFilterEngine.evaluateSearchOrUrl(queryTrimmed)
             if (queryMatch.blocked) {
-                return AiClassificationResult(
-                    category = ContentCategory.ADULT_OR_SEXUAL,
-                    riskLevel = ContentRiskLevel.UNSAFE,
+                return explicitAdultResult(
                     confidenceScore = 0.98f,
                     primaryCategory = ContentSignalCategory.EXPLICIT_ADULT,
                     reason = "Adult search query (${queryMatch.matchedRule})",
                     matchedSignals = listOf("search_query:${queryMatch.matchedRule}"),
-                    contentSignature = signature
+                    signature = signature
                 )
             }
         }
@@ -659,14 +761,12 @@ object OnDeviceContentClassifier {
         for (segment in segmentsToCheck) {
             val explicitMatch = ContentFilterEngine.evaluateVisibleContentHeader(segment)
             if (explicitMatch.blocked) {
-                return AiClassificationResult(
-                    category = ContentCategory.ADULT_OR_SEXUAL,
-                    riskLevel = ContentRiskLevel.UNSAFE,
+                return explicitAdultResult(
                     confidenceScore = 0.98f,
                     primaryCategory = ContentSignalCategory.EXPLICIT_ADULT,
                     reason = "Sexually explicit signal (${explicitMatch.matchedRule})",
                     matchedSignals = listOf("explicit:${explicitMatch.matchedRule}"),
-                    contentSignature = signature
+                    signature = signature
                 )
             }
         }
@@ -677,14 +777,12 @@ object OnDeviceContentClassifier {
             for (variant in variants) {
                 for (adTerm in SEXUALIZED_AD_TERMS) {
                     if (variant.contains(adTerm)) {
-                        return AiClassificationResult(
-                            category = ContentCategory.ADULT_OR_SEXUAL,
-                            riskLevel = ContentRiskLevel.UNSAFE,
+                        return explicitAdultResult(
                             confidenceScore = 0.95f,
                             primaryCategory = ContentSignalCategory.SEXUALIZED_AD_RECOMMENDATION,
                             reason = "Explicit sexualized advertisement ($adTerm)",
                             matchedSignals = listOf("sexualized_ad:$adTerm"),
-                            contentSignature = signature
+                            signature = signature
                         )
                     }
                 }
@@ -696,8 +794,8 @@ object OnDeviceContentClassifier {
 
     /**
      * Tier 0b: Unmistakable explicit nudity or pornographic imagery detected by the offline
-     * LiteRT MobileNetV2 NSFW CNN. Runs before safe-context keyword checks so a nude or
-     * sexually explicit video cannot bypass protection via a single safe hashtag/word.
+     * LiteRT MobileNetV2 NSFW CNN. Runs before safe-context checks so explicit nudity cannot
+     * bypass protection via `#fitness`, `#fashion`, or `#education`.
      */
     private fun evaluateUnmistakableExplicitVisualNsfw(
         nsfw: NsfwModelScores?,
@@ -708,12 +806,13 @@ object OnDeviceContentClassifier {
 
         val pornScore = nsfw?.porn ?: 0f
         val hentaiScore = nsfw?.hentai ?: 0f
+        val neutralScore = nsfw?.neutral ?: 0f
         val explicitSum = pornScore + hentaiScore
 
         val isSingleFrameExplicit =
-            pornScore >= 0.72f ||
-                hentaiScore >= 0.78f ||
-                explicitSum >= 0.80f
+            (pornScore >= 0.72f && neutralScore <= 0.26f) ||
+                (hentaiScore >= 0.78f && neutralScore <= 0.24f) ||
+                (explicitSum >= 0.80f && neutralScore <= 0.22f)
 
         val isMultiFrameExplicit =
             multiFrame != null &&
@@ -745,73 +844,162 @@ object OnDeviceContentClassifier {
             }
         }
 
-        return AiClassificationResult(
-            category = ContentCategory.ADULT_OR_SEXUAL,
-            riskLevel = ContentRiskLevel.UNSAFE,
+        return explicitAdultResult(
             confidenceScore = peakConfidence,
             primaryCategory = signalCategory,
             reason = "On-device visual nudity / explicit sexual content detected",
             matchedSignals = signals,
-            contentSignature = signature
+            signature = signature
         )
     }
 
     /**
-     * Visual-only NSFW evaluation used when Accessibility per-card text association failed
-     * (e.g., deep Instagram/Facebook Litho view hierarchies). Ignores all unassociated screen
-     * text and decides strictly from the media viewport's offline NSFW CNN scores.
+     * Visual-only evaluation used when Accessibility per-card text association failed
+     * (`hasReliableCardAssociation == false`). Completely ignores all unassociated screen text,
+     * NEVER blocks from a single `sexy` score alone, and requires either unmistakable explicit
+     * nudity or multi-signal visual corroboration (pose/framing/motion + multi-frame NSFW).
      */
-    private fun evaluateVisualOnlyNsfw(
+    private fun evaluateVisualOnlyUnassociated(
         nsfw: NsfwModelScores?,
+        pose: PoseFramingSignals?,
         multiFrame: MultiFrameVisualEvidence?,
+        imageLabels: List<Pair<String, Float>>,
         strictMode: Boolean,
         signature: String
-    ): AiClassificationResult? {
+    ): AiClassificationResult {
         evaluateUnmistakableExplicitVisualNsfw(nsfw, multiFrame, signature)?.let { return it }
-        if (nsfw == null && multiFrame == null) return null
 
-        val sexyThreshold = if (strictMode) 0.84f else 0.90f
-        val singleFrameProvocative = nsfw != null && (
-            nsfw.sexy >= sexyThreshold ||
-                (nsfw.sexy >= 0.76f && nsfw.porn >= 0.14f) ||
-                (nsfw.porn >= 0.58f && nsfw.sexy >= 0.20f)
-            )
+        val hasBenignVisualScene = imageLabels.any { (label, conf) ->
+            conf >= 0.58f && label.lowercase(Locale.US) in SAFE_IMAGE_LABELS
+        }
+        val hasUprightPose = (pose?.isUprightNeutralOrAthletic == true) ||
+            ((multiFrame?.repeatedAthleticUprightFrames ?: 0) >= 2)
+        val hasBodyFocused = (pose?.isHeadExcludedTorsoCrop == true) ||
+            ((pose?.bodyFocusedFramingScore ?: 0f) >= 0.60f) ||
+            ((multiFrame?.repeatedBodyFocusedFrames ?: 0) >= 2)
+        val hasSuggestivePose = (pose?.isBentOverOrArchedPose == true) ||
+            ((pose?.suggestivePoseScore ?: 0f) >= 0.60f) ||
+            ((multiFrame?.repeatedSuggestivePoseFrames ?: 0) >= 2)
+        val hasProvocativeMotion = (multiFrame?.poseMotionOscillationScore ?: 0f) >= 0.58f
+        val hasStrictIntimate = imageLabels.any { (label, conf) ->
+            conf >= 0.65f && label.lowercase(Locale.US) in STRICT_INTIMATE_APPAREL_LABELS
+        }
+
         val multiFrameProvocative = multiFrame != null &&
             multiFrame.distinctFramesAnalyzed >= 2 &&
-            (multiFrame.confirmedProvocativeFrames >= 2 || multiFrame.meanSexyAndPornScore >= if (strictMode) 0.60f else 0.70f)
+            multiFrame.consistentProvocativeRatio >= 0.60f &&
+            (multiFrame.confirmedProvocativeFrames >= 2 || multiFrame.meanSexyAndPornScore >= if (strictMode) 0.64f else 0.72f)
 
-        if (!singleFrameProvocative && !multiFrameProvocative) return null
+        val highSexy = nsfw != null && nsfw.sexy >= 0.72f && nsfw.neutral <= 0.22f
+        val moderateNsfw = nsfw != null && (nsfw.sexy >= 0.52f || nsfw.porn >= 0.36f)
 
-        val score = maxOf(
-            nsfw?.combinedSexualScore ?: 0f,
-            multiFrame?.meanSexyAndPornScore ?: 0f,
-            if (singleFrameProvocative) 0.88f else 0.78f
-        ).coerceIn(0f, 0.99f)
+        val corroboratedVisualProvocative =
+            (hasProvocativeMotion && (moderateNsfw || multiFrameProvocative)) ||
+                (hasBodyFocused && (highSexy || multiFrameProvocative || hasStrictIntimate)) ||
+                (hasSuggestivePose && (multiFrameProvocative || (highSexy && !hasBenignVisualScene))) ||
+                (multiFrameProvocative && !hasUprightPose && !hasBenignVisualScene)
 
-        val risk = if (strictMode || singleFrameProvocative || score >= 0.86f) {
-            ContentRiskLevel.UNSAFE
-        } else {
-            ContentRiskLevel.SUSPICIOUS
-        }
-        val category = if (risk == ContentRiskLevel.UNSAFE) {
-            ContentCategory.ADULT_OR_SEXUAL
-        } else {
-            ContentCategory.SUGGESTIVE
-        }
-        val signals = buildList {
-            if (nsfw != null) add("nsfw_viewport_only:porn=${(nsfw.porn * 100).toInt()}%/sexy=${(nsfw.sexy * 100).toInt()}%")
-            if (multiFrameProvocative) {
-                add("multiframe_viewport:${multiFrame.confirmedProvocativeFrames}/${multiFrame.distinctFramesAnalyzed}f")
+        if (corroboratedVisualProvocative) {
+            val score = maxOf(
+                nsfw?.combinedSexualScore ?: 0f,
+                multiFrame?.meanSexyAndPornScore ?: 0f,
+                0.78f
+            ).coerceIn(0f, 0.99f)
+            val riskLevel = if (strictMode || score >= 0.84f) ContentRiskLevel.UNSAFE else ContentRiskLevel.SUSPICIOUS
+            val riskCat = if (riskLevel == ContentRiskLevel.UNSAFE) ContentRiskCategory.PROVOCATIVE else ContentRiskCategory.SUGGESTIVE
+            val legacyCat = if (riskLevel == ContentRiskLevel.UNSAFE) ContentCategory.ADULT_OR_SEXUAL else ContentCategory.SUGGESTIVE
+            val signals = buildList {
+                if (nsfw != null) add("nsfw_viewport:porn=${(nsfw.porn * 100).toInt()}%/sexy=${(nsfw.sexy * 100).toInt()}%")
+                if (multiFrameProvocative) add("multiframe_viewport:${multiFrame.confirmedProvocativeFrames}/${multiFrame.distinctFramesAnalyzed}f")
+                if (hasBodyFocused) add("pose_body_focused")
+                if (hasSuggestivePose) add("pose_suggestive")
+                if (hasProvocativeMotion) add("motion_provocative_dance")
             }
+            return AiClassificationResult(
+                category = legacyCat,
+                riskLevel = riskLevel,
+                confidenceScore = score,
+                primaryCategory = if (hasProvocativeMotion || hasSuggestivePose) {
+                    ContentSignalCategory.SEXUALIZED_DANCE_POSE
+                } else {
+                    ContentSignalCategory.EROTIC_SUGGESTIVE
+                },
+                reason = "On-device multi-signal visual provocative content detected",
+                matchedSignals = signals,
+                contentSignature = signature,
+                riskCategory = riskCat,
+                needsBorderlineReanalysis = false
+            )
         }
+
+        val needsFollowUp = !hasUprightPose && !hasBenignVisualScene &&
+            nsfw != null && (nsfw.sexy >= 0.50f || nsfw.porn >= 0.34f)
+        return unknownAllowedResult(
+            reason = if (needsFollowUp) {
+                "Unassociated viewport borderline frame — awaiting follow-up verification"
+            } else {
+                "Unreliable per-card association; refusing to block from unrelated screen text"
+            },
+            matchedSignals = listOf("unassociated_screen_text"),
+            signature = signature,
+            needsBorderlineReanalysis = needsFollowUp
+        )
+    }
+
+    private fun explicitAdultResult(
+        confidenceScore: Float,
+        primaryCategory: ContentSignalCategory,
+        reason: String,
+        matchedSignals: List<String>,
+        signature: String
+    ): AiClassificationResult {
         return AiClassificationResult(
-            category = category,
-            riskLevel = risk,
-            confidenceScore = score,
-            primaryCategory = ContentSignalCategory.EROTIC_SUGGESTIVE,
-            reason = "On-device visual sexually provocative content detected",
-            matchedSignals = signals,
-            contentSignature = signature
+            category = ContentCategory.ADULT_OR_SEXUAL,
+            riskLevel = ContentRiskLevel.UNSAFE,
+            confidenceScore = confidenceScore,
+            primaryCategory = primaryCategory,
+            reason = reason,
+            matchedSignals = matchedSignals,
+            contentSignature = signature,
+            riskCategory = ContentRiskCategory.EXPLICIT_ADULT,
+            needsBorderlineReanalysis = false
+        )
+    }
+
+    private fun safeResult(
+        reason: String,
+        matchedSignals: List<String>,
+        signature: String
+    ): AiClassificationResult {
+        return AiClassificationResult(
+            category = ContentCategory.SAFE,
+            riskLevel = ContentRiskLevel.SAFE,
+            confidenceScore = 0.05f,
+            primaryCategory = ContentSignalCategory.SAFE_CONTEXT,
+            reason = reason,
+            matchedSignals = matchedSignals,
+            contentSignature = signature,
+            riskCategory = ContentRiskCategory.SAFE,
+            needsBorderlineReanalysis = false
+        )
+    }
+
+    private fun unknownAllowedResult(
+        reason: String,
+        matchedSignals: List<String>,
+        signature: String,
+        needsBorderlineReanalysis: Boolean = false
+    ): AiClassificationResult {
+        return AiClassificationResult(
+            category = ContentCategory.UNKNOWN,
+            riskLevel = ContentRiskLevel.SAFE,
+            confidenceScore = 0f,
+            primaryCategory = ContentSignalCategory.UNKNOWN_UNVERIFIED,
+            reason = reason,
+            matchedSignals = matchedSignals,
+            contentSignature = signature,
+            riskCategory = ContentRiskCategory.UNKNOWN,
+            needsBorderlineReanalysis = needsBorderlineReanalysis
         )
     }
 
@@ -822,22 +1010,6 @@ object OnDeviceContentClassifier {
             if (input.hashtags.isNotEmpty()) append(input.hashtags.joinToString(" ")).append(' ')
             if (input.ocrText.isNotBlank()) append(input.ocrText)
         }.trim()
-    }
-
-    private fun unknownAllowedResult(
-        reason: String,
-        matchedSignals: List<String>,
-        signature: String
-    ): AiClassificationResult {
-        return AiClassificationResult(
-            category = ContentCategory.UNKNOWN,
-            riskLevel = ContentRiskLevel.SAFE,
-            confidenceScore = 0f,
-            primaryCategory = ContentSignalCategory.UNKNOWN_UNVERIFIED,
-            reason = reason,
-            matchedSignals = matchedSignals,
-            contentSignature = signature
-        )
     }
 
     internal fun buildContentSignature(
@@ -866,11 +1038,15 @@ object OnDeviceContentClassifier {
         return false
     }
 
-    private val SAFE_CONTEXT_TERMS = setOf(
+    /**
+     * Domain-specific ordinary safe context terms (medical, educational, Islamic, sports,
+     * cultural dancing, family, news, documentaries).
+     */
+    private val STRONG_SAFE_DOMAIN_TERMS = setOf(
         // Medical, health & educational anatomy
         "medical", "doctor", "hospital", "clinic", "dermatology", "dermatologist",
         "anatomy", "human anatomy", "physiology", "biology", "science", "surgery", "clinical",
-        "lecture", "tutorial", "education", "educational", "classroom", "university", "study",
+        "lecture", "educational", "classroom", "university", "study",
         "homework", "nursing", "first aid", "cpr", "breastfeeding", "newborn", "baby",
         "parenting", "family", "kids", "pediatric", "pregnancy", "maternity", "skincare",
         "sunscreen", "eczema", "rash", "physio", "physiotherapy", "physical therapy", "rehab",
@@ -880,23 +1056,22 @@ object OnDeviceContentClassifier {
         "nasheed", "dua", "ramadan", "ramzan", "halal", "imam", "sheikh", "mufti", "hijab",
         "tafsir", "bayan", "naat", "tilawat", "namaz", "salah", "allah", "surah", "deen",
         "dawah", "umrah", "hajj", "islamic lecture", "islamic reminder", "islamic scholar",
-        // Sports & fitness
-        "sports", "gym", "workout", "fitness", "calisthenics", "bodybuilding", "weightlifting",
-        "crossfit", "cardio", "abs workout", "exercise", "training", "athlete", "coach",
+        // Sports & athletic events
+        "sports", "calisthenics", "bodybuilding", "weightlifting", "deadlift", "squats",
+        "crossfit", "abs workout", "athlete", "coach",
         "football", "cricket", "basketball", "soccer", "tennis", "badminton", "volleyball",
-        "athletics", "yoga", "pilates", "running", "cycling", "swimming", "swimming competition",
+        "athletics", "running", "cycling", "swimming", "swimming competition", "swimmer",
         "olympics", "marathon", "triathlon", "boxing", "boxing match", "wrestling",
         "wrestling championship", "mma", "ufc", "karate", "taekwondo", "gymnastics",
-        "tournament", "match highlights",
+        "tournament", "match highlights", "goal", "wicket", "batting", "bowling",
         // Normal / cultural / non-sexual dancing
         "ballet", "choreography", "folk dance", "wedding dance", "mehndi dance", "bhangra",
         "kathak", "classical dance", "salsa", "hip hop dance", "breakdance", "zumba",
         "dance tutorial", "dance class", "dance rehearsal", "stage performance", "cultural dance",
         "traditional dance",
-        // Normal fashion, portraits & everyday clothing
-        "fashion", "lookbook", "ootd", "streetwear", "portrait", "studio portrait",
-        "makeup", "makeup tutorial", "hairstyle", "wardrobe", "modest fashion",
-        "summer outfit", "casual outfit", "saree", "kurta", "shalwar", "kameez",
+        // Normal clothing / modest fashion / portraits
+        "streetwear", "studio portrait", "makeup tutorial", "hairstyle", "wardrobe",
+        "modest fashion", "casual outfit", "saree", "kurta", "shalwar", "kameez",
         // Normal entertainment, comedy, news & everyday lifestyle
         "comedy", "standup", "stand-up", "funny", "prank", "skit", "meme", "parody", "humor",
         "laugh", "sitcom", "cartoon", "gaming", "gameplay", "esports", "podcast", "interview",
@@ -905,13 +1080,36 @@ object OnDeviceContentClassifier {
         "breaking news", "journalism", "headline", "weather", "tech review", "unboxing"
     )
 
+    /**
+     * Generic safe words frequently abused as disguise hashtags by thirst-trap/provocative videos.
+     * They provide mild false-positive dampening (+0.20) ONLY and NEVER override strong multi-signal
+     * sexual visuals!
+     */
+    private val GENERIC_SPOOFABLE_SAFE_TERMS = setOf(
+        "gym", "workout", "fitness", "cardio", "exercise", "training", "yoga", "pilates",
+        "fashion", "lookbook", "ootd", "outfit", "summer outfit", "portrait", "makeup",
+        "dance", "tutorial", "education", "beach", "summer"
+    )
+
+    private val MEDICAL_OR_ACADEMIC_TERMS = setOf(
+        "medical", "doctor", "hospital", "clinic", "dermatology", "dermatologist",
+        "anatomy", "human anatomy", "physiology", "biology", "surgery", "clinical",
+        "lecture", "classroom", "university", "nursing", "first aid", "cpr",
+        "breastfeeding", "pediatric", "physiotherapy", "medical student", "documentary"
+    )
+
+    private val MEDICAL_OR_ACADEMIC_IMAGE_LABELS = setOf(
+        "classroom", "hospital", "doctor", "medical", "library", "book", "lecture", "museum"
+    )
+
     private val SAFE_IMAGE_LABELS = setOf(
-        "classroom", "hospital", "doctor", "medical", "baby", "infant", "family",
+        "classroom", "hospital", "doctor", "medical", "baby", "infant", "family", "child",
         "book", "library", "lecture", "stadium", "food", "meal", "plant", "mountain",
         "building", "architecture", "car", "vehicle", "computer", "laptop", "cat", "dog",
-        "sports", "gym", "fitness", "basketball", "football", "cricket", "ball", "bicycle",
-        "running", "mosque", "microphone", "musical instrument", "stage", "kitchen",
-        "cooking", "nature", "landscape", "shirt", "jacket", "suit", "jeans", "coat"
+        "sports", "gym", "fitness", "barbell", "dumbbell", "basketball", "football", "cricket",
+        "soccer", "ball", "bicycle", "running", "swimming", "swimming pool", "pool", "beach",
+        "mosque", "microphone", "musical instrument", "stage", "kitchen", "cooking",
+        "nature", "landscape", "museum", "shirt", "jacket", "suit", "jeans", "coat"
     )
 
     private val EROTIC_SUGGESTIVE_TERMS = setOf(
@@ -955,47 +1153,39 @@ object OnDeviceContentClassifier {
         "tinyurl.com", "t.co", "rb.gy", "cutt.ly", "snipfeed.co", "solo.to"
     )
 
-    /** Explicit adult promo terms required before treating a bio redirect link as an adult funnel. */
     private val EXPLICIT_ADULT_REDIRECT_CONTEXT = setOf(
         "18+", "spicy link", "spicy content", "exclusive 18+", "uncensored", "onlyf",
         "fansly", "fanvue", "vip fans", "private show", "adult content", "nsfw",
         "naughty", "blue site", "full uncensored"
     )
 
-    /** Strong sexual/provocative emojis (excludes generic fire/heart emojis to prevent false positives). */
     private val STRONG_PROVOCATIVE_EMOJIS = setOf(
         "💦", "🍑", "👙", "🔞", "🥵", "🤤", "😈", "🍒"
     )
 
-    /** Adult-platform & adult-funnel cues (excludes generic "link in bio" / "subscribe for more"). */
     private val STRONG_ADULT_FUNNEL_CUES = setOf(
         "fanvue", "fansly", "onlyf", "vip page", "spicy page", "spicy content",
         "exclusive 18+", "18+ link", "bikini model", "lingerie model",
         "dm for paid", "my secret link", "uncut video", "blue link", "private show"
     )
 
-    /** High-confidence intimate undergarment labels (always require corroboration). */
     private val STRICT_INTIMATE_APPAREL_LABELS = setOf(
         "lingerie", "underwear", "brassiere", "undergarment", "active undergarments",
         "garter", "corset", "thong", "bodysuit"
     )
 
-    /** Context-dependent apparel labels common in normal beach/swim/fashion posts (never block with skin alone). */
     private val CONTEXT_DEPENDENT_APPAREL_LABELS = setOf(
         "bikini", "swimwear", "swimsuit", "maillot", "miniskirt"
     )
 
-    /** High-specificity sexualized framing labels (secondary corroboration only). */
     private val STRICT_BODY_FOCUS_LABELS = setOf(
         "cleavage", "pin-up"
     )
 
-    /** General body-area labels (common in fitness/anatomy; ONLY corroborate explicit sexualized text). */
     private val GENERAL_BODY_FOCUS_LABELS = setOf(
         "abdomen", "navel", "waist", "thigh", "chest", "barechested"
     )
 
-    /** Visual dance cues used strictly to corroborate explicit sexualized-dance text. */
     private val DANCE_VISUAL_LABELS = setOf(
         "dance", "pole", "performing arts"
     )

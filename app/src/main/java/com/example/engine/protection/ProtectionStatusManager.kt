@@ -66,6 +66,13 @@ object ProtectionStatusManager {
 
         // 1. DNS Firewall, Adult Sites/Keywords/TLDs & SafeSearch
         val dnsReport = when {
+            env.externalVpnConflictActive -> LayerHealthReport(
+                id = LAYER_DNS_VPN,
+                title = "DNS Firewall, Adult Sites & SafeSearch",
+                state = LayerHealthState.FAILED,
+                detail = "Another VPN is active and replaced Aegis DNS Firewall — disconnect the external VPN to restore protection.",
+                repairAction = RepairAction.RESTART_VPN
+            )
             !env.vpnConsentGranted -> LayerHealthReport(
                 id = LAYER_DNS_VPN,
                 title = "DNS Firewall, Adult Sites & SafeSearch",
@@ -84,6 +91,20 @@ object ProtectionStatusManager {
                 title = "DNS Firewall, Adult Sites & SafeSearch",
                 state = LayerHealthState.FAILED,
                 detail = env.lastVpnError ?: "Local DNS Firewall VPN interface is not established.",
+                repairAction = RepairAction.RESTART_VPN
+            )
+            env.privateDnsBypassHost != null -> LayerHealthReport(
+                id = LAYER_DNS_VPN,
+                title = "DNS Firewall, Adult Sites & SafeSearch",
+                state = LayerHealthState.FAILED,
+                detail = "Android Private DNS (${env.privateDnsBypassHost}) is bypassing local DNS filtering — set Private DNS to Off or Automatic.",
+                repairAction = RepairAction.RESTART_VPN
+            )
+            env.httpProxyBypassHost != null -> LayerHealthReport(
+                id = LAYER_DNS_VPN,
+                title = "DNS Firewall, Adult Sites & SafeSearch",
+                state = LayerHealthState.FAILED,
+                detail = "Network HTTP proxy (${env.httpProxyBypassHost}) detected — remove proxy so DNS traffic cannot bypass Aegis.",
                 repairAction = RepairAction.RESTART_VPN
             )
             !env.dnsOperational -> LayerHealthReport(
@@ -105,7 +126,16 @@ object ProtectionStatusManager {
                 id = LAYER_DNS_VPN,
                 title = "DNS Firewall, Adult Sites & SafeSearch",
                 state = LayerHealthState.ACTIVE,
-                detail = "Local IPv4/IPv6 DNS interface established — adult domains, TLDs, and SafeSearch operational."
+                detail = buildString {
+                    append("Local IPv4/IPv6 DNS interface established — adult domains, TLDs, and SafeSearch operational")
+                    if (env.vpnLockdownVerified) {
+                        append(" (Always-on + Lockdown verified).")
+                    } else if (env.vpnAlwaysOnVerified) {
+                        append(" (Always-on VPN verified).")
+                    } else {
+                        append(".")
+                    }
+                }
             )
         }
 

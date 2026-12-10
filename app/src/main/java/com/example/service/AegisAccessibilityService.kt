@@ -22,6 +22,9 @@ import com.example.engine.ContentFilterEngine
 import com.example.engine.FilterMatchResult
 import com.example.engine.ai.MultiFrameVisualAggregator
 import com.example.engine.ai.OnDeviceVisionAnalyzer
+import com.example.engine.protection.AdultAppInstallGuard
+import com.example.engine.protection.AppInstallSource
+import com.example.engine.protection.NetworkBypassMonitor
 import com.example.engine.protection.OnboardingSessionGuard
 import com.example.engine.social.ExtractedFeedCard
 import com.example.engine.social.FeedProtectionAction
@@ -31,6 +34,9 @@ import com.example.engine.social.RecommendationFeedProtector
 import com.example.engine.social.VideoSkipCoordinator
 import com.example.engine.social.VideoSkipHost
 import com.example.engine.social.VideoSkipOutcome
+import com.example.engine.video.DeviceVideoAction
+import com.example.engine.video.DeviceWideVideoProtector
+import com.example.engine.video.LocalVideoLibraryScanner
 import com.example.ui.BlockedInterventionActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -131,13 +137,18 @@ class AegisAccessibilityService : AccessibilityService() {
         OnDeviceVisionAnalyzer.resetRuntimeHealth()
         // Ensure repository & synchronous lock flags are initialized immediately on service bind
         repository.hashCode()
+        NetworkBypassMonitor.startMonitoring(applicationContext)
+        serviceScope.launch {
+            LocalVideoLibraryScanner.hydrateFlaggedVideoNames(repository)
+        }
         autoHealVpnIfNeeded()
-        Log.d(TAG, "AegisAccessibilityService connected; on-device video monitoring armed")
+        Log.d(TAG, "AegisAccessibilityService connected; social & device-wide on-device video monitoring armed")
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         visionAnalyzer.onTrimMemory(level)
+        LocalVideoLibraryScanner.onTrimMemory(level)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -157,15 +168,17 @@ class AegisAccessibilityService : AccessibilityService() {
             return
         }
         // Ignore transient SystemUI / IME / keyboard events so status-bar updates and overlays
-        // NEVER overwrite currentActivePackage or kill the Instagram/Facebook periodic monitor.
+        // NEVER overwrite currentActivePackage or kill the active video monitor.
         val isTransientOverlayPkg = isTransientSystemOrImePackage(pkg)
         if (!isTransientOverlayPkg && pkg != currentActivePackage) {
             val isProtectedSocialOrBrowser = ProtectedPlatform.fromPackageName(pkg) != null
+            val isDeviceVideoApp = DeviceWideVideoProtector.isSupportedDeviceVideoPackage(pkg)
             val isWindowSwitch = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-            if (isProtectedSocialOrBrowser || isWindowSwitch) {
+            if (isProtectedSocialOrBrowser || isDeviceVideoApp || isWindowSwitch) {
                 currentActivePackage = pkg
                 MultiFrameVisualAggregator.resetStream()
-                if (!isProtectedSocialOrBrowser) {
+                DeviceWideVideoProtector.resetPackageHistory()
+                if (!isProtectedSocialOrBrowser && !isDeviceVideoApp) {
                     stopBackgroundVideoMonitor()
                     feedOverlayController.hideAll()
                 }
@@ -210,12 +223,17 @@ class AegisAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Always keep the periodic visual feed monitor armed on supported social video apps
-        // (Instagram, Facebook, TikTok, YouTube, Snapchat, Reddit, X) BEFORE general cooldown returns.
-        if (pkg in VIDEO_MONITOR_PACKAGES && ContentFilterEngine.isAiSocialShieldEnabled()) {
-            val videoPlatform = ProtectedPlatform.fromPackageName(pkg)
-            if (videoPlatform != null && ContentFilterEngine.isPlatformProtected(videoPlatform.key)) {
-                ensureBackgroundVideoMonitorRunning(pkg, videoPlatform)
+        // Always keep the periodic visual video monitor armed on BOTH supported social feeds AND
+        // device-wide video playback apps (Gallery, Photos, Files, VLC, MX Player, OEM Players, Browsers)
+        // BEFORE general cooldown returns.
+        if (ContentFilterEngine.isAiSocialShieldEnabled()) {
+            if (pkg in VIDEO_MONITOR_PACKAGES) {
+                val videoPlatform = ProtectedPlatform.fromPackageName(pkg)
+                if (videoPlatform != null && ContentFilterEngine.isPlatformProtected(videoPlatform.key)) {
+                    ensureBackgroundVideoMonitorRunning(pkg, videoPlatform)
+                }
+            } else if (DeviceWideVideoProtector.isSupportedDeviceVideoPackage(pkg)) {
+                ensureDeviceWideVideoMonitorRunning(pkg)
             }
         }
 
@@ -227,19 +245,22 @@ class AegisAccessibilityService : AccessibilityService() {
         val isScrollEvent = event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
         if (!isScrollEvent && now - lastInterceptTimestamp < cooldown) return
 
-        // 0. Dedicated Installed Adult / Porn App Launch Blocker (never matches normal apps)
-        if (!AccessibilityInterventionPolicy.isNormalUserOrSystemApp(pkg) &&
-            ContentFilterEngine.isAdultOrPornAppPackage(pkg)
+        // 0. Dedicated Installed Adult / Porn App Launch Blocker (catches both static package patterns
+        //    AND dynamically installed adult apps flagged via PackageInstallMonitorReceiver app labels)
+        if (!AdultAppInstallGuard.isProtectedLegitimatePackage(pkg) &&
+            AdultAppInstallGuard.isKnownAdultOrFlaggedPackage(pkg)
         ) {
             lastInterceptTimestamp = now
             stopBackgroundVideoMonitor()
+            val detail = AdultAppInstallGuard.getFlaggedReasonForPackage(pkg)
+                ?: "Adult / porn app blocked ($pkg)"
             triggerBlockIntervention(
                 category = AccessibilityThreatCategory.ADULT_APP_LAUNCH,
                 foregroundPackage = pkg,
                 platformKey = "adult_app",
                 platformName = "Adult / Porn App Blocker",
-                layer = ShieldLayers.APP_SEARCH_GUARD,
-                matchedRule = "Adult / porn app blocked ($pkg)",
+                layer = ShieldLayers.APP_INSTALL_GUARD,
+                matchedRule = detail,
                 sourceNode = null
             )
             return
@@ -283,23 +304,29 @@ class AegisAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 2b. App Store Search & APK Package Installer Adult / Bypass-App Guard (non-closing)
-        if (pkg in APP_STORE_PACKAGES || pkg in PACKAGE_INSTALLER_PACKAGES) {
+        // 2b. Multi-Source Adult / Bypass App Install Guard:
+        //     Play Store, 3P Stores, Package Installers, File Managers (.apk), & Browser APK Downloads
+        if (pkg in APP_STORE_PACKAGES ||
+            pkg in PACKAGE_INSTALLER_PACKAGES ||
+            pkg in AdultAppInstallGuard.FILE_MANAGER_PACKAGES ||
+            pkg in BROWSER_PACKAGES
+        ) {
             val installBlock = detectBlockedAppInstallOrStoreListing(event, pkg)
             if (installBlock != null) {
                 lastInterceptTimestamp = now
                 val (matchedNode, match) = installBlock
-                val surface = if (pkg in PACKAGE_INSTALLER_PACKAGES) {
-                    "APK Installer Guard"
-                } else {
-                    "App Store Install Guard"
+                val surface = when {
+                    pkg in PACKAGE_INSTALLER_PACKAGES -> "APK Installer Guard"
+                    pkg in AdultAppInstallGuard.FILE_MANAGER_PACKAGES -> "File Manager APK Guard"
+                    pkg in BROWSER_PACKAGES -> "Browser APK Download Guard"
+                    else -> "App Store Install Guard"
                 }
                 triggerBlockIntervention(
                     category = AccessibilityThreatCategory.BLOCKED_APK_OR_STORE_INSTALL,
                     foregroundPackage = pkg,
                     platformKey = "app_install_guard",
                     platformName = surface,
-                    layer = ShieldLayers.TAMPER_GUARD,
+                    layer = ShieldLayers.APP_INSTALL_GUARD,
                     matchedRule = "${match.category}: ${match.matchedRule}",
                     sourceNode = matchedNode
                 )
@@ -424,9 +451,176 @@ class AegisAccessibilityService : AccessibilityService() {
                 isScrollTriggered = isScrollEvent
             )
             ensureBackgroundVideoMonitorRunning(pkg, platform)
+        } else if (ContentFilterEngine.isAiSocialShieldEnabled() &&
+            DeviceWideVideoProtector.isSupportedDeviceVideoPackage(pkg)
+        ) {
+            ensureDeviceWideVideoMonitorRunning(pkg)
         } else {
             stopBackgroundVideoMonitor()
         }
+    }
+
+    /**
+     * Device-wide periodic visual monitor for System Gallery, Google Photos, Files & Downloads,
+     * VLC, MX Player, OEM video players, and browser HTML5 video playback.
+     * Reuses the EXACT SAME single [visionAnalyzer] & shared offline LiteRT NSFW model.
+     */
+    private fun ensureDeviceWideVideoMonitorRunning(pkg: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+            !ContentFilterEngine.isOnDeviceVisualSamplingEnabled()
+        ) {
+            return
+        }
+        val existing = videoMonitorJob
+        if (existing != null && existing.isActive && monitoredVideoPackage == pkg) {
+            return
+        }
+        stopBackgroundVideoMonitor()
+        monitoredVideoPackage = pkg
+        videoMonitorJob = serviceScope.launch {
+            while (isActive && _isConnected.value && currentActivePackage == pkg) {
+                val intervalMs = computeAdaptiveVideoSampleIntervalMs()
+                delay(intervalMs)
+
+                if (currentActivePackage != pkg) break
+                if (OnboardingSessionGuard.isInterventionsSuspended()) break
+                if (!ContentFilterEngine.isAiSocialShieldEnabled() ||
+                    !ContentFilterEngine.isOnDeviceVisualSamplingEnabled()
+                ) {
+                    break
+                }
+                if (powerManager?.isInteractive == false) continue
+                if (feedOverlayController.isBlockingOverlayVisible()) continue
+
+                val liveRoot = runCatching { rootInActiveWindow }.getOrNull() ?: continue
+                if (isUserActivelyTyping(liveRoot)) continue
+
+                val surfaceInfo = runCatching {
+                    DeviceWideVideoProtector.inspectAccessibilityWindow(pkg, liveRoot)
+                }.getOrNull() ?: continue
+                if (!surfaceInfo.isActivePlaybackSurface) continue
+
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastAiVisualScanTimestamp < intervalMs) continue
+                if (!visualScanInFlight.compareAndSet(false, true)) continue
+
+                try {
+                    lastAiVisualScanTimestamp = nowMs
+                    val blocked = sampleAndEvaluateDevicePlayback(pkg, surfaceInfo.appDisplayName, surfaceInfo.visibleTitleOrFilename)
+                    if (!blocked && currentActivePackage == pkg && !feedOverlayController.isBlockingOverlayVisible()) {
+                        // Already handled rapid follow-up inside sampleAndEvaluateDevicePlayback when needed
+                    }
+                } finally {
+                    visualScanInFlight.set(false)
+                }
+            }
+        }
+    }
+
+    private suspend fun sampleAndEvaluateDevicePlayback(
+        pkg: String,
+        appDisplayName: String,
+        visibleTitle: String
+    ): Boolean {
+        val capture = visionAnalyzer.sampleAndAnalyzePlaybackViewport(
+            service = this@AegisAccessibilityService,
+            executor = visionExecutor
+        )
+        val signals = when (capture) {
+            is OnDeviceVisionAnalyzer.PlaybackViewportCaptureResult.Analyzed -> capture.signals
+            OnDeviceVisionAnalyzer.PlaybackViewportCaptureResult.SecureOrProtectedScreen -> {
+                Log.d(TAG, "Secure/DRM window detected on $appDisplayName — frame honestly unscannable")
+                return false
+            }
+            OnDeviceVisionAnalyzer.PlaybackViewportCaptureResult.RateLimited,
+            OnDeviceVisionAnalyzer.PlaybackViewportCaptureResult.UnavailableOrFailed -> return false
+        }
+
+        if (currentActivePackage != pkg || feedOverlayController.isBlockingOverlayVisible()) return true
+
+        val verdict = DeviceWideVideoProtector.evaluatePlaybackFrame(
+            packageName = pkg,
+            frameHash = signals.visualFeatures.frameHash,
+            nsfwScores = signals.nsfwScores,
+            visualFeatures = signals.visualFeatures,
+            visibleTitleOrFilename = visibleTitle.ifBlank { signals.ocrText },
+            flaggedSavedVideoNames = LocalVideoLibraryScanner.flaggedVideoDisplayNames.value,
+            nowMs = System.currentTimeMillis()
+        )
+
+        when (verdict.action) {
+            DeviceVideoAction.BLOCK_AND_CONCEAL_PLAYBACK -> {
+                concealAndPauseDeviceVideoPlayback(
+                    pkg = pkg,
+                    appDisplayName = appDisplayName,
+                    reason = verdict.reason,
+                    signature = verdict.signature
+                )
+                return true
+            }
+            DeviceVideoAction.NEED_FOLLOWUP_CONFIRMATION -> {
+                delay(RAPID_MULTIFRAME_FOLLOWUP_DELAY_MS)
+                if (currentActivePackage != pkg || feedOverlayController.isBlockingOverlayVisible()) return true
+                val secondCapture = visionAnalyzer.sampleAndAnalyzePlaybackViewport(
+                    service = this@AegisAccessibilityService,
+                    executor = visionExecutor
+                )
+                val secondSignals = (secondCapture as? OnDeviceVisionAnalyzer.PlaybackViewportCaptureResult.Analyzed)
+                    ?.signals ?: return false
+                val secondVerdict = DeviceWideVideoProtector.evaluatePlaybackFrame(
+                    packageName = pkg,
+                    frameHash = secondSignals.visualFeatures.frameHash,
+                    nsfwScores = secondSignals.nsfwScores,
+                    visualFeatures = secondSignals.visualFeatures,
+                    visibleTitleOrFilename = visibleTitle.ifBlank { secondSignals.ocrText },
+                    flaggedSavedVideoNames = LocalVideoLibraryScanner.flaggedVideoDisplayNames.value,
+                    nowMs = System.currentTimeMillis()
+                )
+                if (secondVerdict.action == DeviceVideoAction.BLOCK_AND_CONCEAL_PLAYBACK) {
+                    concealAndPauseDeviceVideoPlayback(
+                        pkg = pkg,
+                        appDisplayName = appDisplayName,
+                        reason = secondVerdict.reason,
+                        signature = secondVerdict.signature
+                    )
+                    return true
+                }
+                return false
+            }
+            DeviceVideoAction.ALLOW -> return false
+        }
+    }
+
+    private fun concealAndPauseDeviceVideoPlayback(
+        pkg: String,
+        appDisplayName: String,
+        reason: String,
+        signature: String
+    ) {
+        val now = System.currentTimeMillis()
+        if (OnboardingSessionGuard.isInterventionsSuspended(now)) return
+        if (currentActivePackage != pkg) return
+
+        DeviceWideVideoProtector.pauseActivePlaybackSafely(applicationContext)
+        mainHandler.post {
+            if (currentActivePackage != pkg) return@post
+            feedOverlayController.showBlockedVideoConcealOverlay(
+                platformName = appDisplayName,
+                reason = reason,
+                signature = signature,
+                onExitVideo = {
+                    DeviceWideVideoProtector.pauseActivePlaybackSafely(applicationContext)
+                }
+            )
+        }
+        recordDeduplicatedAiEvent(
+            signature = signature,
+            platformKey = "device_video",
+            platformName = appDisplayName,
+            layer = ShieldLayers.DEVICE_VIDEO_GUARD,
+            matchedRule = reason,
+            now = now
+        )
     }
 
     /**
@@ -450,7 +644,7 @@ class AegisAccessibilityService : AccessibilityService() {
         monitoredVideoPackage = pkg
         videoMonitorJob = serviceScope.launch {
             while (isActive && _isConnected.value && currentActivePackage == pkg) {
-                val intervalMs = computeAdaptiveVideoSampleIntervalMs()
+                val intervalMs = computeAdaptiveVideoSampleIntervalMs(platform.key)
                 delay(intervalMs)
 
                 if (currentActivePackage != pkg) break
@@ -521,15 +715,23 @@ class AegisAccessibilityService : AccessibilityService() {
         videoMonitorJob = null
     }
 
-    private fun computeAdaptiveVideoSampleIntervalMs(): Long {
+    private fun computeAdaptiveVideoSampleIntervalMs(platformKey: String? = null): Long {
         val strictMode = ContentFilterEngine.isStrictSocialAiMode()
-        return if (visionAnalyzer.isLowRamMode()) {
+        val baseInterval = if (visionAnalyzer.isLowRamMode()) {
             if (strictMode) AI_VISUAL_SCAN_INTERVAL_LOW_RAM_STRICT_MS
             else AI_VISUAL_SCAN_INTERVAL_LOW_RAM_NORMAL_MS
         } else {
             if (strictMode) AI_VISUAL_SCAN_INTERVAL_STRICT_MS
             else AI_VISUAL_SCAN_INTERVAL_NORMAL_MS
         }
+        // Adaptively tighten sampling cadence on fast-changing videos (non-low-RAM only)
+        if (platformKey != null &&
+            !visionAnalyzer.isLowRamMode() &&
+            MultiFrameVisualAggregator.isFastChangingStream(platformKey)
+        ) {
+            return minOf(baseInterval, 1_100L)
+        }
+        return baseInterval
     }
 
     private fun isUserActivelyTyping(root: AccessibilityNodeInfo): Boolean {
@@ -703,8 +905,15 @@ class AegisAccessibilityService : AccessibilityService() {
             decision.action != FeedProtectionAction.ALLOW
         }
         if (actionable == null) {
-            val needsRapid = visualSignalsByCard.values.any { signals ->
-                MultiFrameVisualAggregator.needsRapidFollowUpSample(signals.nsfwScores)
+            val fastChanging = MultiFrameVisualAggregator.isFastChangingStream(platform.key)
+            val needsRapid = evaluations.any { (_, decision) ->
+                decision.classification.needsBorderlineReanalysis
+            } || visualSignalsByCard.values.any { signals ->
+                MultiFrameVisualAggregator.needsRapidFollowUpSample(
+                    scores = signals.nsfwScores,
+                    poseFraming = signals.poseFraming,
+                    fastChangingScene = fastChanging
+                )
             }
             return VisualScanOutcome(acted = false, needsRapidFollowUp = needsRapid)
         }
@@ -1062,9 +1271,9 @@ class AegisAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Scans Play Store, OEM/third-party App Stores, and Android Package Installer
-     * to block searching for or installing ANY porn/adult/18+ app or bypass VPN/Tor APK,
-     * while leaving all normal app installations completely untouched.
+     * Scans Play Store, OEM/third-party App Stores (both search queries AND app install listing pages),
+     * Android Package Installer, File Managers (`.apk` / `.xapk` entries), and Browser APK download
+     * prompts to block adult/XXX app installations from all sources while leaving legitimate apps untouched.
      */
     private fun detectBlockedAppInstallOrStoreListing(
         event: AccessibilityEvent,
@@ -1072,10 +1281,15 @@ class AegisAccessibilityService : AccessibilityService() {
     ): Pair<AccessibilityNodeInfo?, FilterMatchResult>? {
         val includeVpnBypass = ContentFilterEngine.isStrictLockArmed()
         val isPackageInstaller = pkg in PACKAGE_INSTALLER_PACKAGES
+        val isFileManager = pkg in AdultAppInstallGuard.FILE_MANAGER_PACKAGES
+        val isBrowser = pkg in BROWSER_PACKAGES
+        val isAppStore = pkg in APP_STORE_PACKAGES
 
-        // In App Stores (Play Store, Galaxy Store, etc.), inspect ONLY actively edited search queries
-        // so normal store homepages (e.g., Candy Crush, featured apps) NEVER false-trigger.
-        if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED && event.source?.isEditable == true) {
+        // 1) Actively typed search queries in App Stores / File Managers
+        if ((isAppStore || isFileManager) &&
+            event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
+            event.source?.isEditable == true
+        ) {
             val eventText = event.text.joinToString(" ").trim()
             if (eventText.length >= 3 && !eventText.lowercase().contains("aegis shield")) {
                 val directMatch = ContentFilterEngine.evaluateAppStoreOrApkInstall(
@@ -1092,21 +1306,71 @@ class AegisAccessibilityService : AccessibilityService() {
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
         queue.add(root to 0)
         var visited = 0
+        var hasInstallButtonVisible = false
+        val storeListingCandidates = ArrayList<String>(12)
 
-        while (queue.isNotEmpty() && visited < 65) {
+        while (queue.isNotEmpty() && visited < 75) {
             val (node, depth) = queue.removeFirst()
             visited++
             val isEditableSearch = node.isEditable
             val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val candidate = text.ifEmpty { desc }
 
-            if (text.length >= 3 && !text.lowercase().contains("aegis shield")) {
-                if (isPackageInstaller || isEditableSearch) {
-                    val match = ContentFilterEngine.evaluateAppStoreOrApkInstall(
-                        rawText = text,
-                        includeVpnBypass = includeVpnBypass
-                    )
-                    if (match.blocked) {
-                        return (if (isEditableSearch) node else null) to match
+            if (candidate.length >= 3 && !candidate.lowercase().contains("aegis shield")) {
+                val lower = candidate.lowercase()
+                if (isAppStore && (lower == "install" || lower == "get" || lower == "download apk" || lower == "install apk")) {
+                    hasInstallButtonVisible = true
+                }
+
+                when {
+                    isPackageInstaller -> {
+                        val apkEval = AdultAppInstallGuard.evaluateApkFilenameOrDownload(
+                            rawText = candidate,
+                            source = AppInstallSource.PACKAGE_INSTALLER,
+                            includeVpnBypass = includeVpnBypass
+                        )
+                        if (apkEval.blocked) {
+                            return null to FilterMatchResult(true, apkEval.matchedRule, apkEval.category)
+                        }
+                    }
+                    isFileManager -> {
+                        val apkEval = AdultAppInstallGuard.evaluateApkFilenameOrDownload(
+                            rawText = candidate,
+                            source = AppInstallSource.FILE_MANAGER,
+                            includeVpnBypass = includeVpnBypass
+                        )
+                        if (apkEval.blocked) {
+                            return null to FilterMatchResult(true, apkEval.matchedRule, apkEval.category)
+                        }
+                    }
+                    isBrowser -> {
+                        if (lower.contains(".apk") || lower.contains(".xapk") ||
+                            lower.contains("download file") || lower.contains("file might be harmful")
+                        ) {
+                            val apkEval = AdultAppInstallGuard.evaluateApkFilenameOrDownload(
+                                rawText = candidate,
+                                source = AppInstallSource.BROWSER_APK_DOWNLOAD,
+                                includeVpnBypass = includeVpnBypass
+                            )
+                            if (apkEval.blocked) {
+                                return null to FilterMatchResult(true, apkEval.matchedRule, apkEval.category)
+                            }
+                        }
+                    }
+                    isAppStore && isEditableSearch -> {
+                        val match = ContentFilterEngine.evaluateAppStoreOrApkInstall(
+                            rawText = candidate,
+                            includeVpnBypass = includeVpnBypass
+                        )
+                        if (match.blocked) {
+                            return node to match
+                        }
+                    }
+                    isAppStore -> {
+                        if (candidate.length in 3..140) {
+                            storeListingCandidates.add(candidate)
+                        }
                     }
                 }
             }
@@ -1116,6 +1380,27 @@ class AegisAccessibilityService : AccessibilityService() {
                 }
             }
         }
+
+        // 2) For App Store detail pages (non-editable), ONLY evaluate listing titles when an Install button is visible
+        if (isAppStore && hasInstallButtonVisible) {
+            val source = if (pkg == PLAY_STORE_PACKAGE) {
+                AppInstallSource.PLAY_STORE
+            } else {
+                AppInstallSource.THIRD_PARTY_STORE
+            }
+            for (titleText in storeListingCandidates) {
+                val listingEval = AdultAppInstallGuard.evaluateStoreListingDetail(
+                    visibleTitleOrSummary = titleText,
+                    hasInstallActionVisible = true,
+                    source = source,
+                    includeVpnBypass = includeVpnBypass
+                )
+                if (listingEval.blocked) {
+                    return null to FilterMatchResult(true, listingEval.matchedRule, listingEval.category)
+                }
+            }
+        }
+
         return null
     }
 
@@ -1175,6 +1460,7 @@ class AegisAccessibilityService : AccessibilityService() {
         if (!ContentFilterEngine.isTotalProtectionArmed() &&
             !ContentFilterEngine.isPermanentLockArmed()
         ) return
+        val netState = NetworkBypassMonitor.refreshNow(applicationContext)
         if (AegisVpnService.isRunning.value) {
             vpnHealAttemptsInWindow = 0
             return
@@ -1182,6 +1468,13 @@ class AegisAccessibilityService : AccessibilityService() {
         val now = System.currentTimeMillis()
         if (now - lastVpnAutoHealTimestamp < VPN_AUTO_HEAL_COOLDOWN_MS) return
         lastVpnAutoHealTimestamp = now
+
+        // Android permits only one active VpnService per user at a time: if an external VPN
+        // is actively connected, do not spam restart loops — NetworkBypassMonitor already alerts
+        // the user and will auto-restore Aegis VPN immediately when the external VPN disconnects.
+        if (netState.externalVpnConflictActive) {
+            return
+        }
 
         if (VpnService.prepare(applicationContext) != null) {
             SystemGuardChecker.notifyProtectionNeedsAttention(

@@ -838,6 +838,9 @@ object ContentFilterEngine {
         "dns.google", "dns.google.com", "cloudflare-dns.com", "mozilla.cloudflare-dns.com",
         "one.one.one.one", "1dot1dot1dot1.cloudflare-dns.com", "dns.adguard.com",
         "dns.quad9.net", "doh.opendns.com", "dns.nextdns.io", "dns.adguard-dns.com",
+        "dns.mullvad.net", "doh.mullvad.net", "dns.controld.com", "freedns.controld.com",
+        "dns.sb", "doh.dns.sb", "doh.libredns.gr", "dns.switch.ch", "dns.alidns.com",
+        "doh.pub", "dns.twnic.tw", "chrome.cloudflare-dns.com", "security.cloudflare-dns.com",
         // Popular free web proxy unblockers used to bypass adult site blocks
         "croxyproxy.com", "croxyproxy.rocks", "blockaway.net", "proxysite.com",
         "kproxy.com", "hide.me", "hidester.com", "filterbypass.me", "plainproxies.com",

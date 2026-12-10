@@ -44,7 +44,8 @@ data class OnDeviceVisualSignals(
     val ocrSucceeded: Boolean = true,
     val labelerSucceeded: Boolean = true,
     val wasCachedDuplicateFrame: Boolean = false,
-    val nsfwScores: NsfwModelScores? = null
+    val nsfwScores: NsfwModelScores? = null,
+    val poseFraming: PoseFramingSignals? = null
 )
 
 /**
@@ -66,7 +67,10 @@ class OnDeviceVisionAnalyzer(
 ) {
 
     private val nsfwClassifier: OnDeviceNsfwModelClassifier? =
-        context?.let { OnDeviceNsfwModelClassifier(it.applicationContext, lowRamMode) }
+        context?.let { OnDeviceNsfwModelClassifier.getSharedInstance(it.applicationContext, lowRamMode) }
+
+    private val poseFramingAnalyzer: OnDevicePoseFramingAnalyzer? =
+        context?.let { OnDevicePoseFramingAnalyzer() }
 
     private val textRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -110,6 +114,7 @@ class OnDeviceVisionAnalyzer(
             lowRamMode = true
             nsfwClassifier?.setLowRamMode(true)
             nsfwClassifier?.releaseForMemoryPressureAsync()
+            poseFramingAnalyzer?.releaseForMemoryPressure()
             synchronized(frameCache) {
                 frameCache.evictAll()
             }
@@ -171,11 +176,15 @@ class OnDeviceVisionAnalyzer(
 
         val captureOutcome = captureDownscaledBitmapApi30(service, executor)
         val bitmap = when (captureOutcome) {
-            is CaptureOutcome.Success -> captureOutcome.bitmap
+            is CaptureOutcome.Success -> {
+                _lastCaptureWasSecureOrProtected.value = false
+                captureOutcome.bitmap
+            }
             CaptureOutcome.SecureOrProtectedWindow -> {
-                // Normal on DRM/banking/secure screens — do not mark visual engine permanently failed
+                recordSecureOrProtectedScreen()
                 return null
             }
+            CaptureOutcome.RateLimited -> return null
             is CaptureOutcome.Failed -> {
                 recordRuntimeFailure(captureOutcome.reason, isPermanentUnavailable = captureOutcome.unavailable)
                 return null
@@ -214,8 +223,15 @@ class OnDeviceVisionAnalyzer(
 
         val captureOutcome = captureDownscaledBitmapApi30(service, executor)
         val fullBitmap = when (captureOutcome) {
-            is CaptureOutcome.Success -> captureOutcome.bitmap
-            CaptureOutcome.SecureOrProtectedWindow -> return emptyMap()
+            is CaptureOutcome.Success -> {
+                _lastCaptureWasSecureOrProtected.value = false
+                captureOutcome.bitmap
+            }
+            CaptureOutcome.SecureOrProtectedWindow -> {
+                recordSecureOrProtectedScreen()
+                return emptyMap()
+            }
+            CaptureOutcome.RateLimited -> return emptyMap()
             is CaptureOutcome.Failed -> {
                 recordRuntimeFailure(captureOutcome.reason, isPermanentUnavailable = captureOutcome.unavailable)
                 return emptyMap()
@@ -268,6 +284,78 @@ class OnDeviceVisionAnalyzer(
         }
     }
 
+    sealed interface PlaybackViewportCaptureResult {
+        data class Analyzed(val signals: OnDeviceVisualSignals) : PlaybackViewportCaptureResult
+        data object SecureOrProtectedScreen : PlaybackViewportCaptureResult
+        data object RateLimited : PlaybackViewportCaptureResult
+        data object UnavailableOrFailed : PlaybackViewportCaptureResult
+    }
+
+    /**
+     * Captures ONE permitted display frame for a device-wide video player (Gallery, Google Photos,
+     * Files, VLC, MX Player, OEM player, or browser video), crops the central playback viewport
+     * (`8%..88%` vertical), runs the shared offline LiteRT NSFW CNN + ML Kit OCR/labeler,
+     * and honestly reports `FLAG_SECURE`/DRM screens as [PlaybackViewportCaptureResult.SecureOrProtectedScreen].
+     */
+    suspend fun sampleAndAnalyzePlaybackViewport(
+        service: AccessibilityService,
+        executor: Executor
+    ): PlaybackViewportCaptureResult {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            _runtimeState.value = VisionRuntimeState.UNAVAILABLE
+            _lastError.value = "Android 11+ (API 30) is required for on-device screen frame sampling"
+            return PlaybackViewportCaptureResult.UnavailableOrFailed
+        }
+
+        val captureOutcome = captureDownscaledBitmapApi30(service, executor)
+        val fullBitmap = when (captureOutcome) {
+            is CaptureOutcome.Success -> {
+                _lastCaptureWasSecureOrProtected.value = false
+                captureOutcome.bitmap
+            }
+            CaptureOutcome.SecureOrProtectedWindow -> {
+                recordSecureOrProtectedScreen()
+                return PlaybackViewportCaptureResult.SecureOrProtectedScreen
+            }
+            CaptureOutcome.RateLimited -> return PlaybackViewportCaptureResult.RateLimited
+            is CaptureOutcome.Failed -> {
+                recordRuntimeFailure(captureOutcome.reason, isPermanentUnavailable = captureOutcome.unavailable)
+                return PlaybackViewportCaptureResult.UnavailableOrFailed
+            }
+        }
+
+        return try {
+            val cropped = VisualFrameAnalyzer.cropNormalizedRegion(
+                source = fullBitmap,
+                leftFraction = 0.0f,
+                topFraction = 0.08f,
+                rightFraction = 1.0f,
+                bottomFraction = 0.88f
+            )
+            val signals = if (cropped != null) {
+                try {
+                    analyzeBitmapOnDevice(bitmap = cropped, isCroppedCard = true)
+                } finally {
+                    if (!cropped.isRecycled) cropped.recycle()
+                }
+            } else {
+                analyzeBitmapOnDevice(bitmap = fullBitmap, isCroppedCard = false)
+            }
+            PlaybackViewportCaptureResult.Analyzed(signals)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Device-wide playback viewport analysis failed", t)
+            recordRuntimeFailure(
+                "Playback visual analysis error: ${t.message ?: t.javaClass.simpleName}",
+                isPermanentUnavailable = false
+            )
+            PlaybackViewportCaptureResult.UnavailableOrFailed
+        } finally {
+            if (!fullBitmap.isRecycled) {
+                fullBitmap.recycle()
+            }
+        }
+    }
+
     private suspend fun analyzeBitmapOnDevice(
         bitmap: Bitmap,
         isCroppedCard: Boolean = false
@@ -302,9 +390,24 @@ class OnDeviceVisionAnalyzer(
 
         val inputImage = InputImage.fromBitmap(bitmap, 0)
 
-        // Primary on-device NSFW visual classifier (LiteRT MobileNetV2 5-class offline model)
+        // Primary on-device NSFW visual classifier (single shared LiteRT MobileNetV2 5-class model
+        // with portrait 9:16 full-frame + upper/lower multi-region coverage)
         val nsfwScores = nsfwClassifier?.classifyBitmap(bitmap)
         val nsfwOk = nsfwScores != null && nsfwScores.isModelActive
+
+        // Offline Pose & Camera-Framing analysis (skipped on low-RAM when frame is overwhelmingly clean
+        // or already unmistakable explicit nudity to conserve battery and RAM)
+        val poseAnalyzer = poseFramingAnalyzer
+        val shouldRunPose = poseAnalyzer != null && (
+            !lowRamMode ||
+                nsfwScores == null ||
+                (nsfwScores.porn < 0.74f && nsfwScores.hentai < 0.80f && nsfwScores.safeScore < 0.85f)
+            )
+        val poseFraming = if (shouldRunPose) {
+            poseAnalyzer.analyzeBitmap(bitmap)
+        } else {
+            null
+        }
 
         var ocrOk = false
         val ocrText = runCatching {
@@ -340,7 +443,8 @@ class OnDeviceVisionAnalyzer(
             ocrSucceeded = ocrOk,
             labelerSucceeded = labelerOk,
             wasCachedDuplicateFrame = false,
-            nsfwScores = nsfwScores
+            nsfwScores = nsfwScores,
+            poseFraming = poseFraming
         )
 
         lastProcessedHash = features.frameHash
@@ -364,9 +468,15 @@ class OnDeviceVisionAnalyzer(
         }
     }
 
+    private fun recordSecureOrProtectedScreen() {
+        _lastCaptureWasSecureOrProtected.value = true
+        _secureWindowBlockedCount.value = _secureWindowBlockedCount.value + 1L
+    }
+
     private sealed interface CaptureOutcome {
         data class Success(val bitmap: Bitmap) : CaptureOutcome
         data object SecureOrProtectedWindow : CaptureOutcome
+        data object RateLimited : CaptureOutcome
         data class Failed(val reason: String, val unavailable: Boolean) : CaptureOutcome
     }
 
@@ -429,7 +539,7 @@ class OnDeviceVisionAnalyzer(
                                     unavailable = true
                                 )
                             AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
-                                CaptureOutcome.SecureOrProtectedWindow
+                                CaptureOutcome.RateLimited
                             AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
                                 CaptureOutcome.SecureOrProtectedWindow
                             else ->
@@ -468,6 +578,7 @@ class OnDeviceVisionAnalyzer(
 
     fun close() {
         runCatching { nsfwClassifier?.close() }
+        runCatching { poseFramingAnalyzer?.close() }
         runCatching { textRecognizer.close() }
         runCatching { imageLabeler.close() }
         synchronized(frameCache) { frameCache.evictAll() }
@@ -518,6 +629,17 @@ class OnDeviceVisionAnalyzer(
         private val _framesAnalyzedCount = MutableStateFlow(0L)
         val framesAnalyzedCount: StateFlow<Long> = _framesAnalyzedCount.asStateFlow()
 
+        private val _lastCaptureWasSecureOrProtected = MutableStateFlow(false)
+        val lastCaptureWasSecureOrProtected: StateFlow<Boolean> = _lastCaptureWasSecureOrProtected.asStateFlow()
+
+        private val _secureWindowBlockedCount = MutableStateFlow(0L)
+        val secureWindowBlockedCount: StateFlow<Long> = _secureWindowBlockedCount.asStateFlow()
+
+        internal fun recordSecureScreenDetectedForTests() {
+            _lastCaptureWasSecureOrProtected.value = true
+            _secureWindowBlockedCount.value = _secureWindowBlockedCount.value + 1L
+        }
+
         internal fun hammingDistance64(a: Long, b: Long): Int {
             return java.lang.Long.bitCount(a xor b)
         }
@@ -546,6 +668,8 @@ class OnDeviceVisionAnalyzer(
             _runtimeState.value = if (supportedSdk) VisionRuntimeState.READY else VisionRuntimeState.UNAVAILABLE
             _lastError.value = if (supportedSdk) null else "Android 11+ (API 30) is required for on-device screen frame sampling"
             _framesAnalyzedCount.value = 0L
+            _lastCaptureWasSecureOrProtected.value = false
+            _secureWindowBlockedCount.value = 0L
         }
     }
 }

@@ -9,6 +9,7 @@ import com.example.engine.ai.NsfwModelScores
 import com.example.engine.ai.OnDeviceContentClassifier
 import com.example.engine.ai.OnDeviceNsfwModelClassifier
 import com.example.engine.ai.OnDeviceVisualSignals
+import com.example.engine.ai.PoseFramingSignals
 import com.example.engine.ai.VisualFrameFeatures
 import com.example.engine.social.AccessibleNodeSnapshot
 import com.example.engine.social.ExtractedFeedCard
@@ -173,11 +174,19 @@ class NsfwVisualDetectionPipelineTest {
             hasVideoPlayer = true,
             isVerticalVideoFeed = true
         )
+        // Corroborated multi-signal visual: elevated NSFW CNN + head-excluded body-focused framing
         val visual = OnDeviceVisualSignals(
             ocrText = "",
             imageLabels = emptyList(),
             visualFeatures = VisualFrameFeatures(0.42f, 0.48f, 0.52f, 0x3334ABCD5678EF03L),
-            nsfwScores = NsfwModelScores(drawings = 0.01f, hentai = 0.01f, neutral = 0.06f, porn = 0.05f, sexy = 0.87f)
+            nsfwScores = NsfwModelScores(drawings = 0.01f, hentai = 0.01f, neutral = 0.06f, porn = 0.05f, sexy = 0.87f),
+            poseFraming = PoseFramingSignals(
+                personDetected = true,
+                isPoseDetectorActive = true,
+                bodyFocusedFramingScore = 0.84f,
+                isHeadExcludedTorsoCrop = true,
+                torsoViewportCoverage = 0.62f
+            )
         )
 
         val decision = RecommendationFeedProtector.evaluateFeedCard(provocativeReel, visual, strictMode = true)
@@ -195,6 +204,13 @@ class NsfwVisualDetectionPipelineTest {
                 imageLabels = listOf("Dance" to 0.82f),
                 visualFeatures = VisualFrameFeatures(0.40f, 0.48f, 0.50f, 0x4434ABCD5678EF04L),
                 nsfwScores = NsfwModelScores(drawings = 0.01f, hentai = 0.01f, neutral = 0.24f, porn = 0.06f, sexy = 0.68f),
+                poseFraming = PoseFramingSignals(
+                    personDetected = true,
+                    isPoseDetectorActive = true,
+                    suggestivePoseScore = 0.78f,
+                    isBentOverOrArchedPose = true,
+                    bodyFocusedFramingScore = 0.62f
+                ),
                 isVideoSurface = true,
                 strictMode = true
             )
@@ -372,7 +388,13 @@ class NsfwVisualDetectionPipelineTest {
                 ocrText = "",
                 imageLabels = emptyList(),
                 visualFeatures = VisualFrameFeatures(0.45f, 0.52f, 0.50f, 0x7734ABCD5678EF07L),
-                nsfwScores = NsfwModelScores(drawings = 0.01f, hentai = 0.01f, neutral = 0.05f, porn = 0.06f, sexy = 0.87f)
+                nsfwScores = NsfwModelScores(drawings = 0.01f, hentai = 0.01f, neutral = 0.05f, porn = 0.06f, sexy = 0.87f),
+                poseFraming = PoseFramingSignals(
+                    personDetected = true,
+                    isPoseDetectorActive = true,
+                    bodyFocusedFramingScore = 0.82f,
+                    isHeadExcludedTorsoCrop = true
+                )
             ),
             strictMode = true
         )

@@ -123,6 +123,7 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.mlkit.text.recognition)
   implementation(libs.mlkit.image.labeling)
+  implementation(libs.mlkit.pose.detection)
   implementation(libs.litert)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)

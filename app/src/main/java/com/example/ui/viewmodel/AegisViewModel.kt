@@ -17,6 +17,8 @@ import com.example.engine.FilterMatchResult
 import com.example.engine.ai.OnDeviceVisionAnalyzer
 import com.example.engine.ai.VisionRuntimeState
 import com.example.engine.protection.MasterProtectionHeadline
+import com.example.engine.protection.NetworkBypassMonitor
+import com.example.engine.protection.NetworkBypassState
 import com.example.engine.protection.OnboardingSessionGuard
 import com.example.engine.protection.PermissionStep
 import com.example.engine.protection.ProtectionCooldownEvaluation
@@ -25,6 +27,7 @@ import com.example.engine.protection.ProtectionEnvironmentSnapshot
 import com.example.engine.protection.ProtectionStatusManager
 import com.example.engine.protection.RepairAction
 import com.example.engine.protection.UnifiedProtectionStatus
+import com.example.engine.video.LocalVideoLibraryScanner
 import com.example.service.AegisAccessibilityService
 import com.example.service.AegisVpnService
 import com.example.service.BatterySurvivalStatus
@@ -238,8 +241,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         vpnStatusFlow,
         vpnCountersFlow,
         vpnConsentGrantedFlow,
-        visionTelemetryFlow
-    ) { status, counters, consent, vision ->
+        visionTelemetryFlow,
+        NetworkBypassMonitor.state
+    ) { status, counters, consent, vision, netBypass ->
         VpnTelemetryBundle(
             vpnStarting = status.vpnStarting,
             vpnRunning = status.vpnRunning,
@@ -253,7 +257,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             dnsErrorsCount = counters.errors,
             visualAnalysisState = vision.runtimeState,
             lastVisualAnalysisError = vision.lastError,
-            visualFramesAnalyzed = vision.framesAnalyzed
+            visualFramesAnalyzed = vision.framesAnalyzed,
+            networkBypassState = netBypass
         )
     }
 
@@ -335,7 +340,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             visualSamplingSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
             visualAnalysisState = vpn.visualAnalysisState,
             lastVisualAnalysisError = vpn.lastVisualAnalysisError,
-            antiBypassActive = settings.isVaultLocked || settings.totalProtectionEnabled
+            antiBypassActive = settings.isVaultLocked || settings.totalProtectionEnabled,
+            externalVpnConflictActive = vpn.networkBypassState.externalVpnConflictActive,
+            privateDnsBypassHost = vpn.networkBypassState.privateDnsBypassHost,
+            httpProxyBypassHost = vpn.networkBypassState.httpProxyBypassHost,
+            vpnAlwaysOnVerified = vpn.networkBypassState.vpnAlwaysOnVerified,
+            vpnLockdownVerified = vpn.networkBypassState.vpnLockdownVerified
         )
 
         val protectionStatus = ProtectionStatusManager.evaluate(env)
@@ -473,8 +483,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 wizardActive
 
             if (shouldCoordinateProtection) {
-                if (vpnConsent && !AegisVpnService.isRunning.value) {
+                val netState = NetworkBypassMonitor.refreshNow(ctx)
+                if (vpnConsent && !AegisVpnService.isRunning.value && !netState.externalVpnConflictActive) {
                     AegisVpnService.start(ctx)
+                }
+                if (settings.totalProtectionEnabled) {
+                    LocalVideoLibraryScanner.scheduleIncrementalScanIfPermitted(ctx)
                 }
 
                 val env = buildLiveEnvSnapshot(
@@ -793,7 +807,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             visualSamplingSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
             visualAnalysisState = OnDeviceVisionAnalyzer.runtimeState.value,
             lastVisualAnalysisError = OnDeviceVisionAnalyzer.lastError.value,
-            antiBypassActive = settings.isVaultLocked || settings.totalProtectionEnabled
+            antiBypassActive = settings.isVaultLocked || settings.totalProtectionEnabled,
+            externalVpnConflictActive = NetworkBypassMonitor.state.value.externalVpnConflictActive,
+            privateDnsBypassHost = NetworkBypassMonitor.state.value.privateDnsBypassHost,
+            httpProxyBypassHost = NetworkBypassMonitor.state.value.httpProxyBypassHost,
+            vpnAlwaysOnVerified = NetworkBypassMonitor.state.value.vpnAlwaysOnVerified,
+            vpnLockdownVerified = NetworkBypassMonitor.state.value.vpnLockdownVerified
         )
     }
 
@@ -1008,7 +1027,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val dnsErrorsCount: Long,
         val visualAnalysisState: VisionRuntimeState,
         val lastVisualAnalysisError: String?,
-        val visualFramesAnalyzed: Long
+        val visualFramesAnalyzed: Long,
+        val networkBypassState: NetworkBypassState
     )
 
     private data class PermissionStateBundle(

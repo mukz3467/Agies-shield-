@@ -5,13 +5,16 @@ import com.example.data.local.AegisDao
 import com.example.data.local.AegisDatabase
 import com.example.data.local.BlockEventEntity
 import com.example.data.local.CustomRuleEntity
+import com.example.data.local.DetectedAdultAppEntity
 import com.example.data.local.PlatformRuleEntity
 import com.example.data.local.RuleTypes
+import com.example.data.local.ScannedVideoEntity
 import com.example.data.model.DnsProvider
 import com.example.data.model.ProtectedPlatform
 import com.example.data.prefs.AegisPreferences
 import com.example.data.prefs.AegisSettings
 import com.example.engine.ContentFilterEngine
+import com.example.engine.protection.AdultAppInstallGuard
 import com.example.engine.protection.ProtectionStatusManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +47,7 @@ class AegisRepository(
         )
         scope.launch {
             seedPlatformsIfNeeded()
+            hydrateDetectedAdultApps()
             prefs.ensureStreakInitialized()
             combine(
                 prefs.settingsFlow,
@@ -243,6 +247,37 @@ class AegisRepository(
 
     suspend fun setOnDeviceVisualSamplingEnabled(enabled: Boolean) {
         prefs.setOnDeviceVisualSamplingEnabled(enabled)
+    }
+
+    private suspend fun hydrateDetectedAdultApps() {
+        runCatching {
+            val saved = dao.getDetectedAdultAppsOnce()
+            if (saved.isNotEmpty()) {
+                AdultAppInstallGuard.seedDetectedAdultPackages(
+                    saved.associate { it.packageName to it.matchedRule }
+                )
+            }
+        }
+    }
+
+    suspend fun recordDetectedAdultApp(entity: DetectedAdultAppEntity) {
+        dao.upsertDetectedAdultApp(entity)
+    }
+
+    suspend fun getDetectedAdultAppsOnce(): List<DetectedAdultAppEntity> {
+        return dao.getDetectedAdultAppsOnce()
+    }
+
+    suspend fun getScannedVideoById(mediaId: Long): ScannedVideoEntity? {
+        return dao.getScannedVideoById(mediaId)
+    }
+
+    suspend fun upsertScannedVideo(entity: ScannedVideoEntity) {
+        dao.upsertScannedVideo(entity)
+    }
+
+    suspend fun getFlaggedScannedVideosOnce(): List<ScannedVideoEntity> {
+        return dao.getFlaggedScannedVideosOnce()
     }
 
     fun close() {

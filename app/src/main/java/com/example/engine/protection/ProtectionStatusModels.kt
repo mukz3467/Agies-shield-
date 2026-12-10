@@ -111,7 +111,12 @@ data class ProtectionEnvironmentSnapshot(
         VisionRuntimeState.UNAVAILABLE
     },
     val lastVisualAnalysisError: String? = null,
-    val antiBypassActive: Boolean
+    val antiBypassActive: Boolean,
+    val externalVpnConflictActive: Boolean = false,
+    val privateDnsBypassHost: String? = null,
+    val httpProxyBypassHost: String? = null,
+    val vpnAlwaysOnVerified: Boolean = false,
+    val vpnLockdownVerified: Boolean = false
 )
 
 data class UnifiedProtectionStatus(
