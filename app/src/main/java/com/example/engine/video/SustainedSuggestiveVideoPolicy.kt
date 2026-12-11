@@ -6,9 +6,11 @@ package com.example.engine.video
  */
 internal object SustainedSuggestiveVideoPolicy {
     private const val MIN_DISTINCT_FRAMES = 3
-    private const val MIN_SEXY_SCORE = 0.82f
-    private const val MAX_NEUTRAL_SCORE = 0.18f
-    private const val MIN_MEAN_CONFIRMED_SEXY = 0.84
+    // Moderate calibration: retain 3 distinct-frame confirmation while reducing missed
+    // sustained suggestive clips that score just below the previous very conservative cutoff.
+    private const val MIN_SEXY_SCORE = 0.78f
+    private const val MAX_NEUTRAL_SCORE = 0.22f
+    private const val MIN_MEAN_CONFIRMED_SEXY = 0.80
 
     data class FrameSignal(val sexyScore: Float, val neutralScore: Float)
 
