@@ -109,7 +109,8 @@ class TotalProtectionUnitTest {
                 PermissionStep.VPN_CONSENT,
                 PermissionStep.ACCESSIBILITY,
                 PermissionStep.DEVICE_ADMIN,
-                PermissionStep.BATTERY_OPTIMIZATION
+                PermissionStep.BATTERY_OPTIMIZATION,
+                PermissionStep.MEDIA_LIBRARY
             ),
             ProtectionStatusManager.computeMissingPermissions(zeroPermEnv)
         )
@@ -132,7 +133,8 @@ class TotalProtectionUnitTest {
             listOf(
                 PermissionStep.ACCESSIBILITY,
                 PermissionStep.DEVICE_ADMIN,
-                PermissionStep.BATTERY_OPTIMIZATION
+                PermissionStep.BATTERY_OPTIMIZATION,
+                PermissionStep.MEDIA_LIBRARY
             ),
             missingAfterTwo
         )
@@ -147,6 +149,14 @@ class TotalProtectionUnitTest {
         )
         assertFalse(PermissionStep.NOTIFICATIONS in api32Missing)
         assertEquals(PermissionStep.VPN_CONSENT, api32Missing.first())
+    }
+
+    @Test
+    fun savedVideoLibraryPermissionIsExplicitlyReportedAsMissing() {
+        val status = ProtectionStatusManager.computeMissingPermissions(
+            baseAllReadyEnv().copy(mediaLibraryPermissionGranted = false)
+        )
+        assertEquals(listOf(PermissionStep.MEDIA_LIBRARY), status)
     }
 
     @Test
