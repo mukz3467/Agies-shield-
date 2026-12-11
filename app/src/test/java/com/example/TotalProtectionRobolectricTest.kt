@@ -369,7 +369,7 @@ class TotalProtectionRobolectricTest {
         composeTestRule.onNodeWithTag("unified_permission_setup_dialog").assertIsDisplayed()
         composeTestRule.onNodeWithTag("wizard_grant_continue_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("wizard_pause_setup_button").assertIsDisplayed()
-        composeTestRule.onNodeWithText("STEP 3 OF 5").assertIsDisplayed()
+        composeTestRule.onNodeWithText("STEP 3 OF 6").assertIsDisplayed()
     }
 
     @Test

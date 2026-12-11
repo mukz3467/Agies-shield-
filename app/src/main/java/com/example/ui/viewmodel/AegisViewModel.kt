@@ -186,6 +186,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private val batteryStatusFlow = MutableStateFlow(
         SystemGuardChecker.inspectBatterySurvivalStatus(application)
     )
+    private val mediaLibraryPermissionFlow = MutableStateFlow(
+        LocalVideoLibraryScanner.hasVideoLibraryPermission(application)
+    )
     private val setupWizardVisibleFlow = MutableStateFlow(false)
     private val setupPausedFlow = MutableStateFlow(false)
 
@@ -262,19 +265,27 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private val batteryAndMediaPermissionFlow = combine(
+        batteryStatusFlow,
+        mediaLibraryPermissionFlow
+    ) { batteryStatus, mediaLibraryGranted ->
+        batteryStatus to mediaLibraryGranted
+    }
+
     private val permissionStateFlow = combine(
         notificationGrantedFlow,
         accessibilitySettingFlow,
         AegisAccessibilityService.isConnected,
         deviceAdminActiveFlow,
-        batteryStatusFlow
-    ) { notif, accSetting, accConn, admin, batteryStatus ->
+        batteryAndMediaPermissionFlow
+    ) { notif, accSetting, accConn, admin, batteryAndMedia ->
         PermissionStateBundle(
             notificationGranted = notif,
             accessibilitySettingEnabled = accSetting || accConn,
             accessibilityConnected = accConn,
             deviceAdminActive = admin,
-            batteryStatus = batteryStatus
+            batteryStatus = batteryAndMedia.first,
+            mediaLibraryPermissionGranted = batteryAndMedia.second
         )
     }
 
@@ -326,6 +337,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             accessibilityServiceConnected = perms.accessibilityConnected,
             deviceAdminActive = perms.deviceAdminActive,
             batteryOptimizationIgnored = perms.batteryStatus.isIgnoringBatteryOptimizations,
+            mediaLibraryPermissionGranted = perms.mediaLibraryPermissionGranted,
             backgroundRestrictedByOs = perms.batteryStatus.isBackgroundRestricted,
             hasAggressiveOemBatteryPolicy = perms.batteryStatus.hasAggressiveOemBatteryPolicy,
             oemManufacturerName = perms.batteryStatus.manufacturerName,
@@ -452,12 +464,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val accConnected = AegisAccessibilityService.isConnected.value
         val adminActive = SystemGuardChecker.isDeviceAdminActive(ctx)
         val batteryStatus = SystemGuardChecker.inspectBatterySurvivalStatus(ctx)
+        val mediaLibraryGranted = LocalVideoLibraryScanner.hasVideoLibraryPermission(ctx)
 
         notificationGrantedFlow.value = notifGranted
         vpnConsentGrantedFlow.value = vpnConsent
         accessibilitySettingFlow.value = accSetting || accConnected
         deviceAdminActiveFlow.value = adminActive
         batteryStatusFlow.value = batteryStatus
+        mediaLibraryPermissionFlow.value = mediaLibraryGranted
         installedMapFlow.value = scanInstalledPlatforms()
 
         // If user returned to Aegis Shield outside an active setup wizard, lift temporary onboarding suspension
@@ -498,7 +512,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     accSetting = accSetting || accConnected,
                     accConnected = accConnected,
                     adminActive = adminActive,
-                    batteryStatus = batteryStatus
+                    batteryStatus = batteryStatus,
+                    mediaLibraryGranted = mediaLibraryGranted
                 )
                 val plan = ProtectionStatusManager.buildValidatedActivationPlan(env)
                 val missing = ProtectionStatusManager.computeMissingPermissions(env)
@@ -673,6 +688,16 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     AegisVpnService.start(ctx)
                 }
             }
+            PermissionStep.MEDIA_LIBRARY -> {
+                val mediaGranted = LocalVideoLibraryScanner.hasVideoLibraryPermission(ctx)
+                mediaLibraryPermissionFlow.value = mediaGranted
+                if (mediaGranted) {
+                    LocalVideoLibraryScanner.scheduleIncrementalScanIfPermitted(ctx, force = true)
+                    showBanner("Saved-video protection enabled — local scan queued")
+                } else {
+                    showBanner("Video library access not granted — saved-video scanning is unavailable")
+                }
+            }
             PermissionStep.BATTERY_OPTIMIZATION -> {
                 val realBattery = SystemGuardChecker.inspectBatterySurvivalStatus(ctx)
                 if (!realBattery.isUnrestrictedInAndroid) {
@@ -776,7 +801,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         accSetting: Boolean = accessibilitySettingFlow.value,
         accConnected: Boolean = AegisAccessibilityService.isConnected.value,
         adminActive: Boolean = deviceAdminActiveFlow.value,
-        batteryStatus: BatterySurvivalStatus = batteryStatusFlow.value
+        batteryStatus: BatterySurvivalStatus = batteryStatusFlow.value,
+        mediaLibraryGranted: Boolean = mediaLibraryPermissionFlow.value
     ): ProtectionEnvironmentSnapshot {
         return ProtectionEnvironmentSnapshot(
             totalProtectionEnabled = settings.totalProtectionEnabled,
@@ -793,6 +819,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             accessibilityServiceConnected = accConnected,
             deviceAdminActive = adminActive,
             batteryOptimizationIgnored = batteryStatus.isIgnoringBatteryOptimizations,
+            mediaLibraryPermissionGranted = mediaLibraryGranted,
             backgroundRestrictedByOs = batteryStatus.isBackgroundRestricted,
             hasAggressiveOemBatteryPolicy = batteryStatus.hasAggressiveOemBatteryPolicy,
             oemManufacturerName = batteryStatus.manufacturerName,
@@ -1036,7 +1063,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val accessibilitySettingEnabled: Boolean,
         val accessibilityConnected: Boolean,
         val deviceAdminActive: Boolean,
-        val batteryStatus: BatterySurvivalStatus
+        val batteryStatus: BatterySurvivalStatus,
+        val mediaLibraryPermissionGranted: Boolean
     )
 
     private data class UiExtrasBundle(

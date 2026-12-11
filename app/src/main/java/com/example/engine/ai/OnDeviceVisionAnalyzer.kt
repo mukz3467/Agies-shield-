@@ -365,9 +365,16 @@ class OnDeviceVisionAnalyzer(
         // Fast-path 1: Exact LRU cache hit for identical frame
         synchronized(frameCache) {
             frameCache.get(features.frameHash)?.let { cached ->
-                _runtimeState.value = VisionRuntimeState.ACTIVE
-                _lastError.value = null
-                consecutiveFailures.set(0)
+                if (cached.nsfwScores?.isModelActive == true) {
+                    _runtimeState.value = VisionRuntimeState.ACTIVE
+                    _lastError.value = null
+                    consecutiveFailures.set(0)
+                } else {
+                    recordRuntimeFailure(
+                        "NSFW visual model unavailable — sexual-content video detection is not active",
+                        isPermanentUnavailable = false
+                    )
+                }
                 return cached.copy(wasCachedDuplicateFrame = true)
             }
         }
@@ -379,9 +386,16 @@ class OnDeviceVisionAnalyzer(
             features.frameHash != 0L &&
             hammingDistance64(features.frameHash, lastProcessedHash) <= NEAR_DUPLICATE_HAMMING_THRESHOLD
         ) {
-            _runtimeState.value = VisionRuntimeState.ACTIVE
-            _lastError.value = null
-            consecutiveFailures.set(0)
+            if (prevSignals.nsfwScores?.isModelActive == true) {
+                _runtimeState.value = VisionRuntimeState.ACTIVE
+                _lastError.value = null
+                consecutiveFailures.set(0)
+            } else {
+                recordRuntimeFailure(
+                    "NSFW visual model unavailable — sexual-content video detection is not active",
+                    isPermanentUnavailable = false
+                )
+            }
             return prevSignals.copy(
                 visualFeatures = features,
                 wasCachedDuplicateFrame = true
@@ -427,12 +441,20 @@ class OnDeviceVisionAnalyzer(
             Log.w(TAG, "On-device ML Kit Image Labeling inference failed", e)
         }.getOrDefault(emptyList())
 
-        if (!nsfwOk && !ocrOk && !labelerOk) {
-            recordRuntimeFailure("On-device visual classifiers (NSFW LiteRT, OCR, Image Labeling) failed", isPermanentUnavailable = false)
+        // NSFW LiteRT is the primary classifier for explicit/suggestive video detection.
+        // OCR or generic image labels succeeding must never make the video shield appear ACTIVE
+        // when the NSFW model failed to load or returned no valid scores.
+        if (!nsfwOk) {
+            recordRuntimeFailure(
+                "NSFW visual model unavailable — sexual-content video detection is not active",
+                isPermanentUnavailable = false
+            )
         } else {
             consecutiveFailures.set(0)
             _runtimeState.value = VisionRuntimeState.ACTIVE
             _lastError.value = null
+        }
+        if (ocrOk || labelerOk || nsfwOk) {
             _framesAnalyzedCount.value = _framesAnalyzedCount.value + 1L
         }
 

@@ -78,8 +78,10 @@ fun UnifiedPermissionSetupDialog(
             else -> true
         }
     }
-    val completedCount = allSteps.count { it !in status.missingPermissions }
-    val currentStepIndex = (completedCount + 1).coerceAtMost(allSteps.size)
+    // Progress follows the actual ordered step, not the count of every granted permission.
+    // A later permission may already be granted before the user reaches it.
+    val currentStepIndex = (allSteps.indexOf(currentStep) + 1).coerceIn(1, allSteps.size)
+    val completedCount = currentStepIndex - 1
 
     Dialog(
         onDismissRequest = onPauseSetup,
@@ -318,5 +320,6 @@ private fun stepIcon(step: PermissionStep): ImageVector {
         PermissionStep.ACCESSIBILITY -> Icons.Filled.VerifiedUser
         PermissionStep.DEVICE_ADMIN -> Icons.Filled.AdminPanelSettings
         PermissionStep.BATTERY_OPTIMIZATION -> Icons.Filled.BatteryChargingFull
+        PermissionStep.MEDIA_LIBRARY -> Icons.Filled.Security
     }
 }

@@ -34,6 +34,9 @@ object ProtectionStatusManager {
         if (!env.batteryOptimizationIgnored || env.backgroundRestrictedByOs) {
             missing.add(PermissionStep.BATTERY_OPTIMIZATION)
         }
+        if (!env.mediaLibraryPermissionGranted) {
+            missing.add(PermissionStep.MEDIA_LIBRARY)
+        }
         return missing
     }
 

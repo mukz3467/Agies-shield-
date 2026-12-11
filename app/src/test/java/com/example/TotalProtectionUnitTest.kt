@@ -101,6 +101,7 @@ class TotalProtectionUnitTest {
             accessibilityServiceConnected = false,
             deviceAdminActive = false,
             batteryOptimizationIgnored = false,
+            mediaLibraryPermissionGranted = false,
             vpnDesiredActive = false
         )
         assertEquals(
@@ -109,7 +110,8 @@ class TotalProtectionUnitTest {
                 PermissionStep.VPN_CONSENT,
                 PermissionStep.ACCESSIBILITY,
                 PermissionStep.DEVICE_ADMIN,
-                PermissionStep.BATTERY_OPTIMIZATION
+                PermissionStep.BATTERY_OPTIMIZATION,
+                PermissionStep.MEDIA_LIBRARY
             ),
             ProtectionStatusManager.computeMissingPermissions(zeroPermEnv)
         )
@@ -132,7 +134,8 @@ class TotalProtectionUnitTest {
             listOf(
                 PermissionStep.ACCESSIBILITY,
                 PermissionStep.DEVICE_ADMIN,
-                PermissionStep.BATTERY_OPTIMIZATION
+                PermissionStep.BATTERY_OPTIMIZATION,
+                PermissionStep.MEDIA_LIBRARY
             ),
             missingAfterTwo
         )
@@ -147,6 +150,14 @@ class TotalProtectionUnitTest {
         )
         assertFalse(PermissionStep.NOTIFICATIONS in api32Missing)
         assertEquals(PermissionStep.VPN_CONSENT, api32Missing.first())
+    }
+
+    @Test
+    fun savedVideoLibraryPermissionIsExplicitlyReportedAsMissing() {
+        val status = ProtectionStatusManager.computeMissingPermissions(
+            baseAllReadyEnv().copy(mediaLibraryPermissionGranted = false)
+        )
+        assertEquals(listOf(PermissionStep.MEDIA_LIBRARY), status)
     }
 
     @Test
@@ -277,7 +288,9 @@ class TotalProtectionUnitTest {
             forwardUpstream = { null }
         )
         assertEquals(AegisVpnService.DnsPacketDisposition.UPSTREAM_FAILED, failedResult.disposition)
-        assertNull(failedResult.responsePacket)
+        assertNotNull(failedResult.responsePacket)
+        val servFailRcode = failedResult.responsePacket!![20 + 8 + 3].toInt() and 0x0F
+        assertEquals(2, servFailRcode) // SERVFAIL is returned instead of silently dropping the request.
         assertEquals(3L, AegisVpnService.dnsRequestsReceived.value)
         assertEquals(1L, AegisVpnService.dnsErrorsCount.value)
 
