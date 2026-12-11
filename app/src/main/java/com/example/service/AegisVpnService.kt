@@ -529,9 +529,14 @@ class AegisVpnService : VpnService() {
             }
 
             _dnsErrorsCount.value = _dnsErrorsCount.value + 1L
+            // Always answer the local DNS client. A missing response causes long resolver
+            // timeouts and can make otherwise healthy apps appear completely offline.
+            val servFailPayload = DnsPacketCodec.buildServFailDnsPayload(parsed.dnsPayload)
+            val servFailPacket = DnsPacketCodec.buildDnsResponse(parsed, servFailPayload)
             return DnsPacketHandlingResult(
                 disposition = DnsPacketDisposition.UPSTREAM_FAILED,
-                domain = domain
+                domain = domain,
+                responsePacket = servFailPacket
             )
         }
 
