@@ -56,6 +56,11 @@ enum class PermissionStep(
         stepTitle = "Background Survival Exemption",
         explanation = "Asks Android to exempt Aegis Shield from aggressive battery killers so VPN and Accessibility protection do not disconnect silently.",
         actionLabel = "OPEN BATTERY SETTINGS"
+    ),
+    MEDIA_LIBRARY(
+        stepTitle = "Saved Video Library Protection",
+        explanation = "Allows Aegis Shield to scan video files on your device locally for explicit or sexually suggestive frames. Video frames are analyzed on-device and are not uploaded.",
+        actionLabel = "ALLOW VIDEO LIBRARY ACCESS"
     )
 }
 
@@ -93,6 +98,7 @@ data class ProtectionEnvironmentSnapshot(
     val accessibilityServiceConnected: Boolean,
     val deviceAdminActive: Boolean,
     val batteryOptimizationIgnored: Boolean,
+    val mediaLibraryPermissionGranted: Boolean = true,
     val backgroundRestrictedByOs: Boolean = false,
     val hasAggressiveOemBatteryPolicy: Boolean = false,
     val oemManufacturerName: String = "",
