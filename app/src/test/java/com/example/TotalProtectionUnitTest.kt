@@ -277,7 +277,9 @@ class TotalProtectionUnitTest {
             forwardUpstream = { null }
         )
         assertEquals(AegisVpnService.DnsPacketDisposition.UPSTREAM_FAILED, failedResult.disposition)
-        assertNull(failedResult.responsePacket)
+        assertNotNull(failedResult.responsePacket)
+        val servFailRcode = failedResult.responsePacket!![20 + 8 + 3].toInt() and 0x0F
+        assertEquals(2, servFailRcode) // SERVFAIL is returned instead of silently dropping the request.
         assertEquals(3L, AegisVpnService.dnsRequestsReceived.value)
         assertEquals(1L, AegisVpnService.dnsErrorsCount.value)
 
