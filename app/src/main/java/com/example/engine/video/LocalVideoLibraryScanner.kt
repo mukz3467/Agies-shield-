@@ -84,12 +84,6 @@ object LocalVideoLibraryScanner {
     private const val SAVED_MULTI_FRAME_HENTAI = 0.65f
     private const val SAVED_COMBINED_SEXUAL = 0.85f
     private const val SAVED_COMBINED_MIN_PORN = 0.42f
-    // Sustained suggestive content: 3+ distinct sampled frames, strong sexy probability,
-    // and low neutral probability. A single borderline frame never flags a saved video.
-    private const val SAVED_MULTI_FRAME_SEXY = 0.82f
-    private const val SAVED_MULTI_FRAME_SEXY_MAX_NEUTRAL = 0.18f
-    private const val SAVED_MULTI_FRAME_SEXY_MIN_COUNT = 3
-    private const val SAVED_MULTI_FRAME_SEXY_MEAN = 0.84
 
     private val scannerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val scanInFlight = AtomicBoolean(false)
@@ -178,14 +172,13 @@ object LocalVideoLibraryScanner {
             (s.porn >= SAVED_SINGLE_UNMISTAKABLE_PORN || s.hentai >= SAVED_SINGLE_UNMISTAKABLE_HENTAI) &&
                 s.neutral <= SAVED_SINGLE_MAX_NEUTRAL
         }
-        val confirmedSexyFrames = activeScores.filter { s ->
-            s.sexy >= SAVED_MULTI_FRAME_SEXY &&
-                s.neutral <= SAVED_MULTI_FRAME_SEXY_MAX_NEUTRAL
+        val suggestiveFrameSignals = activeScores.map { s ->
+            SustainedSuggestiveVideoPolicy.FrameSignal(s.sexy, s.neutral)
         }
-        val meanConfirmedSexy = confirmedSexyFrames.map { it.sexy }.average()
-        val sustainedSuggestiveVideo = activeScores.size >= SAVED_MULTI_FRAME_SEXY_MIN_COUNT &&
-            confirmedSexyFrames.size >= SAVED_MULTI_FRAME_SEXY_MIN_COUNT &&
-            meanConfirmedSexy >= SAVED_MULTI_FRAME_SEXY_MEAN
+        val confirmedSexyFrameCount =
+            SustainedSuggestiveVideoPolicy.confirmedFrameCount(suggestiveFrameSignals)
+        val sustainedSuggestiveVideo =
+            SustainedSuggestiveVideoPolicy.isConfirmed(suggestiveFrameSignals)
 
         val verdict = when {
             explicitFrames >= 2 -> SavedVideoVerdict.FLAGGED_EXPLICIT
@@ -202,7 +195,7 @@ object LocalVideoLibraryScanner {
             flaggedFrameCount = maxOf(
                 explicitFrames,
                 if (unmistakableSingleFrame) 1 else 0,
-                if (sustainedSuggestiveVideo) confirmedSexyFrames.size else 0
+                if (sustainedSuggestiveVideo) confirmedSexyFrameCount else 0
             ),
             analyzedFrameCount = activeScores.size
         )
