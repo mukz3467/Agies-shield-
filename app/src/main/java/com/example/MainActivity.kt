@@ -158,6 +158,12 @@ fun AegisShieldApp(
         viewModel.onPermissionStepCallback(PermissionStep.BATTERY_OPTIMIZATION)
     }
 
+    val mediaLibraryPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.onPermissionStepCallback(PermissionStep.MEDIA_LIBRARY)
+    }
+
     fun openAccessibilitySettings() {
         OnboardingSessionGuard.markPermissionPromptLaunched(PermissionStep.ACCESSIBILITY)
         AegisAccessibilityService.grantTemporarySettingsBoostGrace()
@@ -227,6 +233,19 @@ fun AegisShieldApp(
                 deviceAdminLauncher.launch(intent)
             }
             PermissionStep.BATTERY_OPTIMIZATION -> openBatteryOptimizationSettings()
+            PermissionStep.MEDIA_LIBRARY -> {
+                val permissions = when {
+                    Build.VERSION.SDK_INT >= 34 -> arrayOf(
+                        Manifest.permission.READ_MEDIA_VIDEO,
+                        Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+                    )
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+                        Manifest.permission.READ_MEDIA_VIDEO
+                    )
+                    else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                }
+                mediaLibraryPermissionLauncher.launch(permissions)
+            }
         }
     }
 
