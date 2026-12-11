@@ -308,7 +308,9 @@ class AegisVpnService : VpnService() {
             val sendPacket = DatagramPacket(dnsQuery, dnsQuery.size, addr, 53)
             socket.send(sendPacket)
 
-            val respBuf = ByteArray(2048)
+            // Large enough for common DNSSEC / larger answer sets; avoid truncating replies and
+            // forcing clients into TCP DNS, which this local UDP-only TUN proxy does not handle.
+            val respBuf = ByteArray(4096)
             val recvPacket = DatagramPacket(respBuf, respBuf.size)
             socket.receive(recvPacket)
             respBuf.copyOf(recvPacket.length)
