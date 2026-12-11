@@ -74,6 +74,7 @@ object LocalVideoLibraryScanner {
     private const val MIN_SCAN_INTERVAL_MS = 5 * 60_000L
     private const val INTER_FRAME_YIELD_MS = 140L
     private const val FRAME_TARGET_DIM = 224
+    private const val NEXT_BATCH_DELAY_MS = 20_000L
 
     // Multi-frame explicit confirmation thresholds for saved video files
     private const val SAVED_SINGLE_UNMISTAKABLE_PORN = 0.82f
@@ -171,11 +172,19 @@ object LocalVideoLibraryScanner {
             (s.porn >= SAVED_SINGLE_UNMISTAKABLE_PORN || s.hentai >= SAVED_SINGLE_UNMISTAKABLE_HENTAI) &&
                 s.neutral <= SAVED_SINGLE_MAX_NEUTRAL
         }
+        val suggestiveFrameSignals = activeScores.map { s ->
+            SustainedSuggestiveVideoPolicy.FrameSignal(s.sexy, s.neutral)
+        }
+        val confirmedSexyFrameCount =
+            SustainedSuggestiveVideoPolicy.confirmedFrameCount(suggestiveFrameSignals)
+        val sustainedSuggestiveVideo =
+            SustainedSuggestiveVideoPolicy.isConfirmed(suggestiveFrameSignals)
 
         val verdict = when {
             explicitFrames >= 2 -> SavedVideoVerdict.FLAGGED_EXPLICIT
             unmistakableSingleFrame -> SavedVideoVerdict.FLAGGED_EXPLICIT
             combinedSexualFrames >= 3 -> SavedVideoVerdict.FLAGGED_EXPLICIT
+            sustainedSuggestiveVideo -> SavedVideoVerdict.FLAGGED_EXPLICIT
             else -> SavedVideoVerdict.SAFE
         }
 
@@ -183,7 +192,11 @@ object LocalVideoLibraryScanner {
             verdict = verdict,
             maxPornScore = maxPorn,
             maxSexyScore = maxSexy,
-            flaggedFrameCount = maxOf(explicitFrames, if (unmistakableSingleFrame) 1 else 0),
+            flaggedFrameCount = maxOf(
+                explicitFrames,
+                if (unmistakableSingleFrame) 1 else 0,
+                if (sustainedSuggestiveVideo) confirmedSexyFrameCount else 0
+            ),
             analyzedFrameCount = activeScores.size
         )
     }
@@ -356,6 +369,16 @@ object LocalVideoLibraryScanner {
         lastPassCompletedMs = System.currentTimeMillis()
         _scanState.value = LibraryScanState.COMPLETED
         Log.d(TAG, "Incremental saved-video scan complete: scanned=$scannedThisPass, flagged=${_flaggedVideoDisplayNames.value.size}")
+
+        // Continue through the library in bounded batches. Each pass remains capped at 12 videos
+        // to protect 4GB devices; the next pass skips unchanged cached items and reaches the next
+        // unscanned files. Stop naturally when a pass finds no additional videos.
+        if (scannedThisPass >= MAX_VIDEOS_PER_PASS && !lowMemoryPaused) {
+            scannerScope.launch {
+                delay(NEXT_BATCH_DELAY_MS)
+                scheduleIncrementalScanIfPermitted(context.applicationContext, force = true)
+            }
+        }
         return LibraryScanState.COMPLETED
     }
 

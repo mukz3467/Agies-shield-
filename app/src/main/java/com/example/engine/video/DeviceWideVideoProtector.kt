@@ -79,6 +79,7 @@ object DeviceWideVideoProtector {
     private const val FOLLOWUP_PORN_THRESHOLD = 0.42f
     private const val FOLLOWUP_SEXY_THRESHOLD = 0.65f
 
+
     private data class PlaybackFrameSample(
         val timestampMs: Long,
         val frameHash: Long,
@@ -419,7 +420,25 @@ object DeviceWideVideoProtector {
             )
         }
 
-        // Rule 3: Borderline single frame -> request rapid follow-up frame instead of false-blocking
+        // Rule 3: Sustained suggestive/provocative video evidence.
+        // The sexy class alone is noisy, so require 3 perceptually distinct high-confidence frames
+        // and a strong mean score across those corroborating frames. Neutral/ordinary frames do not count.
+        val suggestiveFrameSignals = distinctFrames.map { sample ->
+            SustainedSuggestiveVideoPolicy.FrameSignal(sample.sexy, sample.neutral)
+        }
+        val confirmedSexyFrameCount =
+            SustainedSuggestiveVideoPolicy.confirmedFrameCount(suggestiveFrameSignals)
+        if (SustainedSuggestiveVideoPolicy.isConfirmed(suggestiveFrameSignals)) {
+            resetPackageHistory(pkgKey)
+            return DeviceVideoVerdict(
+                action = DeviceVideoAction.BLOCK_AND_CONCEAL_PLAYBACK,
+                reason = "Sustained sexually suggestive video confirmed across ${confirmedSexyFrameCount} distinct frames",
+                signature = "device_suggestive_${pkgKey}_${frameHash}",
+                distinctExplicitFrames = confirmedSexyFrameCount
+            )
+        }
+
+        // Rule 4: Borderline single frame -> request rapid follow-up frame instead of false-blocking
         val needsFollowUp = nsfwScores.porn >= FOLLOWUP_PORN_THRESHOLD ||
             nsfwScores.hentai >= FOLLOWUP_PORN_THRESHOLD ||
             (nsfwScores.sexy >= FOLLOWUP_SEXY_THRESHOLD && nsfwScores.neutral < 0.35f)
