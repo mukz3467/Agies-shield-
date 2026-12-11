@@ -47,6 +47,21 @@ class UnifiedVideoRiskRegressionTest {
     }
 
     @Test
+    fun sustainedBorderlineSuggestiveFramesAreDetectedAfterThreeDistinctSamples() {
+        val borderlineSuggestive = listOf(
+            scores(neutral = 0.20f, sexy = 0.79f),
+            scores(neutral = 0.19f, sexy = 0.80f),
+            scores(neutral = 0.18f, sexy = 0.81f),
+            scores(neutral = 0.72f, sexy = 0.18f)
+        )
+
+        val result = LocalVideoLibraryScanner.evaluateSampledVideoFrames(borderlineSuggestive)
+
+        assertEquals(SavedVideoVerdict.FLAGGED_EXPLICIT, result.verdict)
+        assertEquals(3, result.flaggedFrameCount)
+    }
+
+    @Test
     fun oneHighSexyFrameDoesNotFlagAnOtherwiseOrdinarySavedVideo() {
         val oneNoisyFrame = listOf(
             scores(neutral = 0.08f, sexy = 0.90f),
