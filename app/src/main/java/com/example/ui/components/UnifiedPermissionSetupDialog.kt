@@ -318,5 +318,6 @@ private fun stepIcon(step: PermissionStep): ImageVector {
         PermissionStep.ACCESSIBILITY -> Icons.Filled.VerifiedUser
         PermissionStep.DEVICE_ADMIN -> Icons.Filled.AdminPanelSettings
         PermissionStep.BATTERY_OPTIMIZATION -> Icons.Filled.BatteryChargingFull
+        PermissionStep.MEDIA_LIBRARY -> Icons.Filled.VideoLibrary
     }
 }
