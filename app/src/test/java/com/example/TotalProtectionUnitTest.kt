@@ -101,6 +101,7 @@ class TotalProtectionUnitTest {
             accessibilityServiceConnected = false,
             deviceAdminActive = false,
             batteryOptimizationIgnored = false,
+            mediaLibraryPermissionGranted = false,
             vpnDesiredActive = false
         )
         assertEquals(
