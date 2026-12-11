@@ -146,6 +146,24 @@ object DnsPacketCodec {
         return response
     }
 
+    /** Build an explicit SERVFAIL response instead of silently dropping a DNS request. */
+    fun buildServFailDnsPayload(queryDns: ByteArray): ByteArray {
+        val response = queryDns.copyOf()
+        if (response.size >= 12) {
+            val originalFlags = response[2].toInt() and 0xFF
+            response[2] = (originalFlags or 0x80).toByte()
+            // RA=1, RCODE=2 (SERVFAIL); preserve the request's RD bit.
+            response[3] = ((response[3].toInt() and 0xF0) or 0x82).toByte()
+            response[6] = 0
+            response[7] = 0
+            response[8] = 0
+            response[9] = 0
+            response[10] = 0
+            response[11] = 0
+        }
+        return response
+    }
+
     /**
      * Wraps a DNS response payload into a complete IPv4 or IPv6 + UDP packet addressed back to the local client.
      */
