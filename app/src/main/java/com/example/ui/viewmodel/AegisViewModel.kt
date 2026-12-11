@@ -265,21 +265,27 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private val batteryAndMediaPermissionFlow = combine(
+        batteryStatusFlow,
+        mediaLibraryPermissionFlow
+    ) { batteryStatus, mediaLibraryGranted ->
+        batteryStatus to mediaLibraryGranted
+    }
+
     private val permissionStateFlow = combine(
         notificationGrantedFlow,
         accessibilitySettingFlow,
         AegisAccessibilityService.isConnected,
         deviceAdminActiveFlow,
-        batteryStatusFlow,
-        mediaLibraryPermissionFlow
-    ) { notif, accSetting, accConn, admin, batteryStatus, mediaLibraryGranted ->
+        batteryAndMediaPermissionFlow
+    ) { notif, accSetting, accConn, admin, batteryAndMedia ->
         PermissionStateBundle(
             notificationGranted = notif,
             accessibilitySettingEnabled = accSetting || accConn,
             accessibilityConnected = accConn,
             deviceAdminActive = admin,
-            batteryStatus = batteryStatus,
-            mediaLibraryPermissionGranted = mediaLibraryGranted
+            batteryStatus = batteryAndMedia.first,
+            mediaLibraryPermissionGranted = batteryAndMedia.second
         )
     }
 
