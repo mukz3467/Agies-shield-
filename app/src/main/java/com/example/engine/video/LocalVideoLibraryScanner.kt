@@ -376,7 +376,7 @@ object LocalVideoLibraryScanner {
         if (scannedThisPass >= MAX_VIDEOS_PER_PASS && !lowMemoryPaused) {
             scannerScope.launch {
                 delay(NEXT_BATCH_DELAY_MS)
-                scheduleIncrementalScanIfPermitted(appContext, force = true)
+                scheduleIncrementalScanIfPermitted(context.applicationContext, force = true)
             }
         }
         return LibraryScanState.COMPLETED
