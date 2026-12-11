@@ -255,23 +255,44 @@ class AegisVpnService : VpnService() {
         }
     }
 
+    /**
+     * Forward through the selected family-safe resolver first, then fail over to the
+     * other family-safe providers. This avoids taking every app offline when one DNS
+     * provider or route is temporarily unavailable without falling back to an
+     * unfiltered public resolver.
+     */
     private fun forwardToUpstreamDns(dnsQuery: ByteArray): ByteArray? {
-        val provider = activeUpstreamDns
-        val resp = queryUpstream(provider.primaryIp, dnsQuery)
-            ?: queryUpstream(provider.secondaryIp, dnsQuery)
-        if (resp != null) {
-            consecutiveDnsFailures.set(0)
-            _dnsOperational.value = true
-            _lastVpnError.value = null
-        } else {
-            val fails = consecutiveDnsFailures.incrementAndGet()
-            Log.w(TAG, "Upstream DNS (${provider.displayName}) failed to respond (consecutive=$fails)")
-            if (fails >= DNS_FAILURE_THRESHOLD) {
-                _dnsOperational.value = false
-                _lastVpnError.value = "Upstream DNS (${provider.displayName}) unreachable ($fails timeouts)"
+        val preferred = activeUpstreamDns
+        val providers = listOf(preferred) + DnsProvider.entries.filter { it != preferred }
+        var response: ByteArray? = null
+        var respondingProvider: DnsProvider? = null
+
+        for (provider in providers) {
+            response = queryUpstream(provider.primaryIp, dnsQuery)
+                ?: queryUpstream(provider.secondaryIp, dnsQuery)
+            if (response != null) {
+                respondingProvider = provider
+                break
             }
         }
-        return resp
+
+        if (response != null) {
+            consecutiveDnsFailures.set(0)
+            _dnsOperational.value = true
+            _lastVpnError.value = if (respondingProvider != preferred) {
+                "Using backup family-safe DNS: ${respondingProvider?.displayName}"
+            } else {
+                null
+            }
+        } else {
+            val fails = consecutiveDnsFailures.incrementAndGet()
+            Log.w(TAG, "All family-safe upstream DNS providers failed (preferred=${preferred.displayName}, consecutive=$fails)")
+            if (fails >= DNS_FAILURE_THRESHOLD) {
+                _dnsOperational.value = false
+                _lastVpnError.value = "All family-safe DNS providers are unreachable ($fails failed queries)"
+            }
+        }
+        return response
     }
 
     private fun queryUpstream(serverIp: String, dnsQuery: ByteArray): ByteArray? {
@@ -282,7 +303,7 @@ class AegisVpnService : VpnService() {
                 Log.w(TAG, "VpnService.protect(socket) returned false for upstream $serverIp")
                 return null
             }
-            socket.soTimeout = 2500
+            socket.soTimeout = DNS_UPSTREAM_TIMEOUT_MS
             val addr = InetAddress.getByName(serverIp)
             val sendPacket = DatagramPacket(dnsQuery, dnsQuery.size, addr, 53)
             socket.send(sendPacket)
@@ -424,6 +445,7 @@ class AegisVpnService : VpnService() {
         private const val CHANNEL_ID = "aegis_vpn_shield_channel"
         private const val NOTIFICATION_ID = 4109
         private const val DNS_FAILURE_THRESHOLD = 5
+        private const val DNS_UPSTREAM_TIMEOUT_MS = 900
         private const val LOCAL_VPN_ADDRESS = "10.88.0.1"
         private const val LOCAL_DNS_SERVER = "10.88.0.2"
         private const val LOCAL_VPN_IPV6_ADDRESS = "fd00:ae61:5::1"
