@@ -10,6 +10,6 @@ import android.content.Intent
  */
 class AegisDeviceAdminReceiver : DeviceAdminReceiver() {
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
-        return "Aegis Shield Device Admin helps deter impulsive removal while protection is active."
+        return "You can deactivate Aegis Shield Device Admin now and uninstall the app normally."
     }
 }

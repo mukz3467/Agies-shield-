@@ -1,21 +1,10 @@
 package com.example.engine.ai
 
-import android.graphics.Bitmap
-import android.util.Log
-import com.google.android.gms.tasks.Task
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.pose.Pose
-import com.google.mlkit.vision.pose.PoseDetection
-import com.google.mlkit.vision.pose.PoseDetector
-import com.google.mlkit.vision.pose.PoseLandmark
-import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
- * Pure-JVM landmark enum for deterministic offline pose & camera-framing geometry tests.
+ * Pure-JVM landmark enum for deterministic offline pose & camera-framing geometry utilities.
  */
 enum class BodyJoint {
     NOSE,
@@ -43,121 +32,14 @@ data class NormalizedJointPoint(
 )
 
 /**
- * Offline on-device Pose & Camera-Framing analyzer powered by Google ML Kit Base Pose Detection
- * (`com.google.mlkit:pose-detection`, bundled BlazePose Lite CPU model — zero cloud uploads,
- * 4 GB RAM safe).
+ * Pure-Kotlin geometric posture/framing helper.
  *
- * Purpose:
- * - Complements the static MobileNetV2 NSFW CNN so Aegis Shield can distinguish:
- *   1. Ordinary upright / athletic / portrait / cultural-dance framing (face + upright torso visible),
- *   2. Body-focused camera framing (head/face excluded or edge-clipped while torso/hips fill frame),
- *   3. Suggestive / bent-over / arched-back / rear-facing hip-dominant poses.
- * - Exposes hip & shoulder center coordinates per frame so [MultiFrameVisualAggregator] can measure
- *   rhythmic hip oscillation vs full-body athletic/cultural dance movement across distinct frames.
- * - Pose geometry NEVER triggers blocking on its own; it only corroborates or dampens other signals.
+ * Heavy runtime ML Kit BlazePose inference was intentionally removed from the live Accessibility
+ * loop to dramatically reduce APK size, RAM usage, and OEM battery kills on 4 GB devices.
  */
-class OnDevicePoseFramingAnalyzer : AutoCloseable {
+object OnDevicePoseFramingAnalyzer {
 
-    @Volatile
-    private var detector: PoseDetector? = null
-
-    @Volatile
-    private var permanentlyUnavailable = false
-
-    private fun ensureDetector(): PoseDetector? {
-        if (permanentlyUnavailable) return null
-        detector?.let { return it }
-        return synchronized(this) {
-            if (permanentlyUnavailable) return@synchronized null
-            detector ?: runCatching {
-                val options = PoseDetectorOptions.Builder()
-                    .setDetectorMode(PoseDetectorOptions.SINGLE_IMAGE_MODE)
-                    .build()
-                PoseDetection.getClient(options)
-            }.onFailure { err ->
-                Log.w(TAG, "ML Kit Pose Detector unavailable on this device", err)
-                permanentlyUnavailable = true
-            }.getOrNull()?.also { detector = it }
-        }
-    }
-
-    /**
-     * Runs offline BlazePose Lite inference on a downscaled software [bitmap] and converts the
-     * detected body landmarks into [PoseFramingSignals].
-     * Returns `null` if pose detection is unavailable or failed (never fabricates signals).
-     */
-    suspend fun analyzeBitmap(bitmap: Bitmap): PoseFramingSignals? {
-        if (bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) return null
-        val client = ensureDetector() ?: return null
-        return runCatching {
-            val inputImage = InputImage.fromBitmap(bitmap, 0)
-            val pose = client.process(inputImage).awaitOrThrow()
-            extractSignalsFromPose(pose, bitmap.width.toFloat(), bitmap.height.toFloat())
-        }.onFailure { err ->
-            Log.w(TAG, "On-device pose detection inference failed", err)
-        }.getOrNull()
-    }
-
-    fun releaseForMemoryPressure() {
-        synchronized(this) {
-            runCatching { detector?.close() }
-            detector = null
-        }
-    }
-
-    override fun close() {
-        releaseForMemoryPressure()
-    }
-
-    private fun extractSignalsFromPose(pose: Pose, width: Float, height: Float): PoseFramingSignals {
-        if (width <= 0f || height <= 0f) {
-            return PoseFramingSignals(personDetected = false, isPoseDetectorActive = true)
-        }
-        val mapped = HashMap<BodyJoint, NormalizedJointPoint>(16)
-
-        fun mapLandmark(joint: BodyJoint, type: Int) {
-            val lm = pose.getPoseLandmark(type) ?: return
-            val conf = lm.inFrameLikelihood.coerceIn(0f, 1f)
-            if (conf < 0.25f) return
-            mapped[joint] = NormalizedJointPoint(
-                x = (lm.position.x / width).coerceIn(-0.15f, 1.15f),
-                y = (lm.position.y / height).coerceIn(-0.15f, 1.15f),
-                confidence = conf
-            )
-        }
-
-        mapLandmark(BodyJoint.NOSE, PoseLandmark.NOSE)
-        mapLandmark(BodyJoint.LEFT_EYE, PoseLandmark.LEFT_EYE)
-        mapLandmark(BodyJoint.RIGHT_EYE, PoseLandmark.RIGHT_EYE)
-        mapLandmark(BodyJoint.LEFT_SHOULDER, PoseLandmark.LEFT_SHOULDER)
-        mapLandmark(BodyJoint.RIGHT_SHOULDER, PoseLandmark.RIGHT_SHOULDER)
-        mapLandmark(BodyJoint.LEFT_ELBOW, PoseLandmark.LEFT_ELBOW)
-        mapLandmark(BodyJoint.RIGHT_ELBOW, PoseLandmark.RIGHT_ELBOW)
-        mapLandmark(BodyJoint.LEFT_HIP, PoseLandmark.LEFT_HIP)
-        mapLandmark(BodyJoint.RIGHT_HIP, PoseLandmark.RIGHT_HIP)
-        mapLandmark(BodyJoint.LEFT_KNEE, PoseLandmark.LEFT_KNEE)
-        mapLandmark(BodyJoint.RIGHT_KNEE, PoseLandmark.RIGHT_KNEE)
-        mapLandmark(BodyJoint.LEFT_ANKLE, PoseLandmark.LEFT_ANKLE)
-        mapLandmark(BodyJoint.RIGHT_ANKLE, PoseLandmark.RIGHT_ANKLE)
-
-        return analyzeNormalizedLandmarks(mapped)
-    }
-
-    private suspend fun <T> Task<T>.awaitOrThrow(): T = suspendCancellableCoroutine { cont ->
-        addOnSuccessListener { result ->
-            if (cont.isActive) cont.resume(result)
-        }
-        addOnFailureListener { ex ->
-            if (cont.isActive) cont.resumeWith(Result.failure(ex))
-        }
-        addOnCanceledListener {
-            if (cont.isActive) cont.resumeWith(Result.failure(IllegalStateException("Pose task cancelled")))
-        }
-    }
-
-    companion object {
-        private const val TAG = "OnDevicePoseFraming"
-        private const val MIN_VISIBLE_CONFIDENCE = 0.50f
+    private const val MIN_VISIBLE_CONFIDENCE = 0.50f
 
         /**
          * Pure-JVM geometric interpreter mapping normalized `[0..1]` body landmarks into
@@ -333,5 +215,4 @@ class OnDevicePoseFramingAnalyzer : AutoCloseable {
                 meanLandmarkConfidence = meanConf
             )
         }
-    }
 }

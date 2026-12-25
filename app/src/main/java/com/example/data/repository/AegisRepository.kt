@@ -67,7 +67,8 @@ class AegisRepository(
                     totalProtectionArmed = settings.totalProtectionEnabled,
                     aiSocialShieldEnabled = settings.aiSocialShieldEnabled,
                     strictSocialAiMode = settings.strictSocialAiMode,
-                    onDeviceVisualSamplingEnabled = settings.onDeviceVisualSamplingEnabled
+                    onDeviceVisualSamplingEnabled = settings.onDeviceVisualSamplingEnabled,
+                    blockShortFormFeeds = settings.blockShortFormFeeds
                 )
             }.collect { }
         }
@@ -247,6 +248,10 @@ class AegisRepository(
 
     suspend fun setOnDeviceVisualSamplingEnabled(enabled: Boolean) {
         prefs.setOnDeviceVisualSamplingEnabled(enabled)
+    }
+
+    suspend fun setBlockShortFormFeeds(enabled: Boolean) {
+        prefs.setBlockShortFormFeeds(enabled)
     }
 
     private suspend fun hydrateDetectedAdultApps() {

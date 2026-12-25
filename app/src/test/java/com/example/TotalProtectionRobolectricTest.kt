@@ -456,7 +456,13 @@ class TotalProtectionRobolectricTest {
         }
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("uninstall_gate_screen").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("uninstall_48h_countdown_panel").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("cancel_uninstall_48h_button").performScrollTo().assertIsDisplayed()
+        if (ContentFilterEngine.ALLOW_INSTANT_UNINSTALL) {
+            composeTestRule.onNodeWithTag("instant_uninstall_test_panel").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("instant_disarm_uninstall_button").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("open_app_info_uninstall_button").performScrollTo().assertIsDisplayed()
+        } else {
+            composeTestRule.onNodeWithTag("uninstall_48h_countdown_panel").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("cancel_uninstall_48h_button").performScrollTo().assertIsDisplayed()
+        }
     }
 }

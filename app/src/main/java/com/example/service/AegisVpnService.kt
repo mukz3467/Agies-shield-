@@ -22,6 +22,7 @@ import com.example.data.local.ShieldLayers
 import com.example.data.model.DnsProvider
 import com.example.data.repository.AegisRepository
 import com.example.engine.ContentFilterEngine
+import com.example.engine.diagnostics.AegisLiveDiagnostics
 import com.example.engine.protection.NetworkBypassMonitor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -107,8 +108,10 @@ class AegisVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                if (ContentFilterEngine.isTotalProtectionArmed() ||
-                    ContentFilterEngine.isPermanentLockArmed()
+                if (!ContentFilterEngine.ALLOW_INSTANT_UNINSTALL && (
+                        ContentFilterEngine.isTotalProtectionArmed() ||
+                            ContentFilterEngine.isPermanentLockArmed()
+                        )
                 ) {
                     startFirewall()
                     return START_STICKY
@@ -186,7 +189,19 @@ class AegisVpnService : VpnService() {
                 _isRunning.value = true
                 refreshAlwaysOnAndLockdownStatus()
                 registerNetworkSwitchCallback()
-                NetworkBypassMonitor.refreshNow(applicationContext)
+                val netState = NetworkBypassMonitor.refreshNow(applicationContext)
+                val dnsHostDesc = netState.privateDnsServerName ?: if (netState.privateDnsActive) "auto" else "off"
+                AegisLiveDiagnostics.log(
+                    "VPN",
+                    "Local DNS Firewall active (upstream=${activeUpstreamDns.displayName}, privateDns=$dnsHostDesc)"
+                )
+                if (netState.privateDnsBypassHost != null) {
+                    AegisLiveDiagnostics.log(
+                        "VPN",
+                        "Private DNS (${netState.privateDnsBypassHost}) bypasses local UDP-53 VPN — set Private DNS to adult-filter-dns.cleanbrowsing.org",
+                        isWarning = true
+                    )
+                }
                 SystemGuardChecker.clearAttentionNotification(applicationContext)
                 repository.setVpnDesiredActive(true)
 
@@ -228,6 +243,10 @@ class AegisVpnService : VpnService() {
                             }
                         }
                         if (result.disposition == DnsPacketDisposition.BLOCKED_NXDOMAIN && result.domain != null) {
+                            AegisLiveDiagnostics.log(
+                                "DNS",
+                                "Blocked domain: ${result.domain} (${result.matchedCategory ?: "Adult"})"
+                            )
                             repository.recordBlockedEvent(
                                 platformKey = "dns_network",
                                 platformName = "Network / Browser",
@@ -255,44 +274,36 @@ class AegisVpnService : VpnService() {
         }
     }
 
-    /**
-     * Forward through the selected family-safe resolver first, then fail over to the
-     * other family-safe providers. This avoids taking every app offline when one DNS
-     * provider or route is temporarily unavailable without falling back to an
-     * unfiltered public resolver.
-     */
     private fun forwardToUpstreamDns(dnsQuery: ByteArray): ByteArray? {
-        val preferred = activeUpstreamDns
-        val providers = listOf(preferred) + DnsProvider.entries.filter { it != preferred }
-        var response: ByteArray? = null
-        var respondingProvider: DnsProvider? = null
-
-        for (provider in providers) {
-            response = queryUpstream(provider.primaryIp, dnsQuery)
-                ?: queryUpstream(provider.secondaryIp, dnsQuery)
-            if (response != null) {
-                respondingProvider = provider
-                break
-            }
+        val provider = activeUpstreamDns
+        val fallbackProvider = if (provider == DnsProvider.ADGUARD_FAMILY) {
+            DnsProvider.CLEANBROWSING_ADULT
+        } else {
+            DnsProvider.ADGUARD_FAMILY
         }
-
-        if (response != null) {
+        val resp = queryUpstream(provider.primaryIp, dnsQuery)
+            ?: queryUpstream(provider.secondaryIp, dnsQuery)
+            ?: queryUpstream(fallbackProvider.primaryIp, dnsQuery)
+        if (resp != null) {
             consecutiveDnsFailures.set(0)
             _dnsOperational.value = true
-            _lastVpnError.value = if (respondingProvider != preferred) {
-                "Using backup family-safe DNS: ${respondingProvider?.displayName}"
-            } else {
-                null
-            }
+            _lastVpnError.value = null
         } else {
             val fails = consecutiveDnsFailures.incrementAndGet()
-            Log.w(TAG, "All family-safe upstream DNS providers failed (preferred=${preferred.displayName}, consecutive=$fails)")
+            Log.w(TAG, "Upstream DNS (${provider.displayName}) failed to respond (consecutive=$fails)")
+            if (fails == 1 || fails % 5 == 0) {
+                AegisLiveDiagnostics.log(
+                    "VPN",
+                    "Upstream UDP-53 DNS timeout ($fails) — mobile ISP may block port 53; use Android Private DNS",
+                    isWarning = true
+                )
+            }
             if (fails >= DNS_FAILURE_THRESHOLD) {
                 _dnsOperational.value = false
-                _lastVpnError.value = "All family-safe DNS providers are unreachable ($fails failed queries)"
+                _lastVpnError.value = "Upstream DNS (${provider.displayName}) unreachable ($fails timeouts)"
             }
         }
-        return response
+        return resp
     }
 
     private fun queryUpstream(serverIp: String, dnsQuery: ByteArray): ByteArray? {
@@ -303,14 +314,12 @@ class AegisVpnService : VpnService() {
                 Log.w(TAG, "VpnService.protect(socket) returned false for upstream $serverIp")
                 return null
             }
-            socket.soTimeout = DNS_UPSTREAM_TIMEOUT_MS
+            socket.soTimeout = 2500
             val addr = InetAddress.getByName(serverIp)
             val sendPacket = DatagramPacket(dnsQuery, dnsQuery.size, addr, 53)
             socket.send(sendPacket)
 
-            // Large enough for common DNSSEC / larger answer sets; avoid truncating replies and
-            // forcing clients into TCP DNS, which this local UDP-only TUN proxy does not handle.
-            val respBuf = ByteArray(4096)
+            val respBuf = ByteArray(2048)
             val recvPacket = DatagramPacket(respBuf, respBuf.size)
             socket.receive(recvPacket)
             respBuf.copyOf(recvPacket.length)
@@ -395,6 +404,7 @@ class AegisVpnService : VpnService() {
             "VPN connection revoked externally in Android Settings"
         }
         _lastVpnError.value = reason
+        AegisLiveDiagnostics.log("VPN", reason, isWarning = true)
         val preserveDesiredActive = ContentFilterEngine.isTotalProtectionArmed() ||
             ContentFilterEngine.isPermanentLockArmed()
         if (preserveDesiredActive) {
@@ -447,7 +457,6 @@ class AegisVpnService : VpnService() {
         private const val CHANNEL_ID = "aegis_vpn_shield_channel"
         private const val NOTIFICATION_ID = 4109
         private const val DNS_FAILURE_THRESHOLD = 5
-        private const val DNS_UPSTREAM_TIMEOUT_MS = 900
         private const val LOCAL_VPN_ADDRESS = "10.88.0.1"
         private const val LOCAL_DNS_SERVER = "10.88.0.2"
         private const val LOCAL_VPN_IPV6_ADDRESS = "fd00:ae61:5::1"
@@ -531,14 +540,9 @@ class AegisVpnService : VpnService() {
             }
 
             _dnsErrorsCount.value = _dnsErrorsCount.value + 1L
-            // Always answer the local DNS client. A missing response causes long resolver
-            // timeouts and can make otherwise healthy apps appear completely offline.
-            val servFailPayload = DnsPacketCodec.buildServFailDnsPayload(parsed.dnsPayload)
-            val servFailPacket = DnsPacketCodec.buildDnsResponse(parsed, servFailPayload)
             return DnsPacketHandlingResult(
                 disposition = DnsPacketDisposition.UPSTREAM_FAILED,
-                domain = domain,
-                responsePacket = servFailPacket
+                domain = domain
             )
         }
 

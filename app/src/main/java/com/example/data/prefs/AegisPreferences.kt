@@ -39,6 +39,7 @@ data class AegisSettings(
     val aiSocialShieldEnabled: Boolean = true,
     val strictSocialAiMode: Boolean = true,
     val onDeviceVisualSamplingEnabled: Boolean = true,
+    val blockShortFormFeeds: Boolean = true,
     val protectionOffCooldown: ProtectionOffCooldownRecord = ProtectionOffCooldownRecord()
 ) {
     val isTimedLockActive: Boolean
@@ -113,6 +114,7 @@ class AegisPreferences(private val context: Context) {
         val AI_SOCIAL_SHIELD_ENABLED = booleanPreferencesKey("ai_social_shield_enabled")
         val STRICT_SOCIAL_AI_MODE = booleanPreferencesKey("strict_social_ai_mode")
         val ON_DEVICE_VISUAL_SAMPLING_ENABLED = booleanPreferencesKey("on_device_visual_sampling_enabled")
+        val BLOCK_SHORT_FORM_FEEDS = booleanPreferencesKey("block_short_form_feeds")
 
         // Separate 4-Day (96-Hour) Protection Deactivation Cooldown Keys
         val OFF_INITIATED_WALL_MS = longPreferencesKey("protection_off_initiated_wall_ms")
@@ -145,6 +147,7 @@ class AegisPreferences(private val context: Context) {
             aiSocialShieldEnabled = prefs[Keys.AI_SOCIAL_SHIELD_ENABLED] ?: true,
             strictSocialAiMode = prefs[Keys.STRICT_SOCIAL_AI_MODE] ?: true,
             onDeviceVisualSamplingEnabled = prefs[Keys.ON_DEVICE_VISUAL_SAMPLING_ENABLED] ?: true,
+            blockShortFormFeeds = prefs[Keys.BLOCK_SHORT_FORM_FEEDS] ?: true,
             protectionOffCooldown = ProtectionOffCooldownRecord(
                 initiatedWallMs = prefs[Keys.OFF_INITIATED_WALL_MS] ?: 0L,
                 deadlineWallMs = prefs[Keys.OFF_DEADLINE_WALL_MS] ?: 0L,
@@ -452,6 +455,12 @@ class AegisPreferences(private val context: Context) {
     suspend fun setOnDeviceVisualSamplingEnabled(enabled: Boolean) {
         context.aegisDataStore.edit { prefs ->
             prefs[Keys.ON_DEVICE_VISUAL_SAMPLING_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setBlockShortFormFeeds(enabled: Boolean) {
+        context.aegisDataStore.edit { prefs ->
+            prefs[Keys.BLOCK_SHORT_FORM_FEEDS] = enabled
         }
     }
 }

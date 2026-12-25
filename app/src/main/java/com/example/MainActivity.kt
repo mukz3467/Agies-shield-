@@ -3,7 +3,11 @@ package com.example
 import android.Manifest
 import android.app.Activity
 import android.app.admin.DevicePolicyManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -199,6 +203,41 @@ fun AegisShieldApp(
         }
     }
 
+    fun openPrivateDnsSettings() {
+        AegisAccessibilityService.grantTemporarySettingsBoostGrace()
+        runCatching {
+            val intent = Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            runCatching {
+                val fallback = Intent(Settings.ACTION_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(fallback)
+            }
+        }
+    }
+
+    fun copyToClipboard(label: String, text: String, confirmationMessage: String) {
+        runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+            viewModel.showBanner(confirmationMessage)
+        }
+    }
+
+    fun openPlatformApp(packageName: String) {
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { context.startActivity(launchIntent) }
+        } else {
+            viewModel.showBanner("App not installed on this device")
+        }
+    }
+
     fun dispatchPermissionStep(step: PermissionStep) {
         OnboardingSessionGuard.markPermissionPromptLaunched(step)
         when (step) {
@@ -259,6 +298,17 @@ fun AegisShieldApp(
         }
     }
 
+    fun openAppInfoSettings() {
+        AegisAccessibilityService.grantTemporarySettingsBoostGrace()
+        runCatching {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+    }
+
     LaunchedEffect(viewModel) {
         viewModel.uiCommands.collect { command ->
             when (command) {
@@ -301,6 +351,7 @@ fun AegisShieldApp(
                     onVerifyPassword = { viewModel.verifyPin(it) },
                     onDisarmForUninstall = { viewModel.disarmAntiUninstallForRemoval() },
                     onOpenDeviceAdminSettings = { openDeviceAdminSettings() },
+                    onOpenAppInfoSettings = { openAppInfoSettings() },
                     onClose = { showUninstallGate = false }
                 )
             } else {
@@ -310,7 +361,9 @@ fun AegisShieldApp(
                     onCentralProtectionClick = { viewModel.onCentralProtectionPrimaryClick() },
                     onRepairActionClick = { action -> viewModel.requestRepairAction(action) },
                     onRequestProtectionOff96h = {
-                        if (uiState.settings.hasPinSet) {
+                        if (com.example.engine.ContentFilterEngine.ALLOW_INSTANT_UNINSTALL) {
+                            viewModel.deactivateTotalProtectionImmediatelyForTesting()
+                        } else if (uiState.settings.hasPinSet) {
                             pinErrorMessage = null
                             showPinVerifyForOff = true
                         } else {
@@ -522,10 +575,20 @@ fun AegisShieldApp(
     if (showAdvancedSettings) {
         AdvancedSettingsDialog(
             uiState = uiState,
+            onToggleBlockShortFormFeeds = { viewModel.setBlockShortFormFeeds(it) },
             onToggleStrictSocialAi = { viewModel.setStrictSocialAiMode(it) },
             onToggleOnDeviceVision = { viewModel.setOnDeviceVisualSampling(it) },
             onSelectDnsProvider = { viewModel.selectDnsProvider(it) },
             onTestQueryChange = { viewModel.updateTestQuery(it) },
+            onOpenPrivateDnsSettings = { openPrivateDnsSettings() },
+            onCopyPrivateDnsHostname = { host ->
+                copyToClipboard("Private DNS Hostname", host, "Copied: $host")
+            },
+            onOpenPlatformApp = { pkg -> openPlatformApp(pkg) },
+            onCopyDiagnosticLog = { logText ->
+                copyToClipboard("Aegis Diagnostic Log", logText, "Live diagnostic log copied")
+            },
+            onClearDiagnosticLog = { viewModel.clearLiveDiagnostics() },
             onOpenBatterySettings = { viewModel.openBatterySettingsFromAdvanced() },
             onOpenAlwaysOnVpnSettings = { viewModel.openAlwaysOnVpnSettingsFromAdvanced() },
             onOpenPinSetup = {

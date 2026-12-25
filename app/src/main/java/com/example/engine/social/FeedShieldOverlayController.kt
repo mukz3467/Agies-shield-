@@ -37,9 +37,159 @@ class FeedShieldOverlayController(private val serviceContext: Context) {
     @Volatile
     private var blockingOverlayVisible: Boolean = false
 
+    @Volatile
+    private var activeOverlayIsShortForm: Boolean = false
+
     fun isSuspiciousOverlayVisible(): Boolean = blockingOverlayVisible
 
     fun isBlockingOverlayVisible(): Boolean = blockingOverlayVisible
+
+    fun hideShortFormOverlayIfActive() {
+        if (!activeOverlayIsShortForm) return
+        activeOverlayIsShortForm = false
+        blockingOverlayVisible = false
+        mainHandler.post {
+            removeSuspiciousOverlayInternal()
+        }
+    }
+
+    /**
+     * Instant, non-closing shield overlay for blocked short-form / discovery feeds
+     * (Instagram Reels/Explore, YouTube Shorts, Facebook Reels, TikTok For You, Snapchat Spotlight).
+     * Conceals the feed immediately so zero thirst-trap frames appear, with a single safe
+     * "Leave Feed" button that returns the user to their normal tab without closing the app.
+     */
+    fun showShortFormFeedBlockedOverlay(
+        platformName: String,
+        surfaceLabel: String,
+        signature: String,
+        onLeaveShortFormFeed: () -> Unit
+    ) {
+        blockingOverlayVisible = true
+        activeOverlayIsShortForm = true
+        mainHandler.post {
+            if (suspiciousOverlayView != null && activeSignature == signature) {
+                return@post
+            }
+            removeSuspiciousOverlayInternal()
+            activeSignature = signature
+
+            val root = LinearLayout(serviceContext).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setBackgroundColor(Color.argb(252, 10, 10, 12))
+                val pad = dp(24)
+                setPadding(pad, pad, pad, pad)
+                isClickable = true
+                isFocusable = true
+            }
+
+            val card = LinearLayout(serviceContext).apply {
+                orientation = LinearLayout.VERTICAL
+                val cardPad = dp(22)
+                setPadding(cardPad, cardPad, cardPad, cardPad)
+                background = GradientDrawable().apply {
+                    setColor(Color.WHITE)
+                    cornerRadius = dp(22).toFloat()
+                    setStroke(dp(2), Color.BLACK)
+                }
+            }
+
+            val badge = TextView(serviceContext).apply {
+                text = "AEGIS SHIELD • FOCUS & FEED GUARD"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.DEFAULT_BOLD
+                val hPad = dp(12)
+                val vPad = dp(6)
+                setPadding(hPad, vPad, hPad, vPad)
+                background = GradientDrawable().apply {
+                    setColor(Color.BLACK)
+                    cornerRadius = dp(10).toFloat()
+                }
+            }
+
+            val title = TextView(serviceContext).apply {
+                text = "${surfaceLabel.uppercase()} BLOCKED"
+                setTextColor(Color.BLACK)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                typeface = Typeface.DEFAULT_BOLD
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(14) }
+            }
+
+            val subtitle = TextView(serviceContext).apply {
+                text = "Short-form & Explore feeds are blocked to prevent thirst traps and suggestive recommendations.\n\nYour normal $platformName messages, chats, and regular content stay open."
+                setTextColor(Color.rgb(42, 42, 48))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+
+            val leaveButton = Button(serviceContext).apply {
+                text = "GO BACK TO SAFE TAB"
+                contentDescription = "Leave blocked short-form feed"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                isAllCaps = true
+                minHeight = dp(50)
+                background = GradientDrawable().apply {
+                    setColor(Color.BLACK)
+                    cornerRadius = dp(14).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(18) }
+                setOnClickListener {
+                    activeOverlayIsShortForm = false
+                    removeSuspiciousOverlayInternal()
+                    onLeaveShortFormFeed()
+                }
+            }
+
+            card.addView(badge)
+            card.addView(title)
+            card.addView(subtitle)
+            card.addView(leaveButton)
+
+            root.addView(
+                card,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+
+            val layoutParams = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.CENTER
+            }
+
+            runCatching {
+                windowManager.addView(root, layoutParams)
+                suspiciousOverlayView = root
+                blockingOverlayVisible = true
+                activeOverlayIsShortForm = true
+            }.onFailure {
+                suspiciousOverlayView = null
+                activeSignature = null
+                blockingOverlayVisible = false
+                activeOverlayIsShortForm = false
+            }
+        }
+    }
 
     private val autoDismissBannerRunnable = Runnable {
         removeBlockedBannerInternal()

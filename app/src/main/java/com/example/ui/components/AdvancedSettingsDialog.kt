@@ -22,10 +22,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lock
@@ -34,6 +38,8 @@ import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.RemoveRedEye
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,13 +59,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.model.DnsProvider
+import com.example.engine.diagnostics.AegisLiveDiagnostics
+import com.example.engine.protection.PlatformAlgorithmChecklist
 import com.example.ui.theme.CeramicBorder
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.EmeraldContainer
@@ -81,10 +93,16 @@ import com.example.ui.viewmodel.AegisUiState
 @Composable
 fun AdvancedSettingsDialog(
     uiState: AegisUiState,
+    onToggleBlockShortFormFeeds: (Boolean) -> Unit,
     onToggleStrictSocialAi: (Boolean) -> Unit,
     onToggleOnDeviceVision: (Boolean) -> Unit,
     onSelectDnsProvider: (DnsProvider) -> Unit,
     onTestQueryChange: (String) -> Unit,
+    onOpenPrivateDnsSettings: () -> Unit,
+    onCopyPrivateDnsHostname: (String) -> Unit,
+    onOpenPlatformApp: (String) -> Unit,
+    onCopyDiagnosticLog: (String) -> Unit,
+    onClearDiagnosticLog: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenAlwaysOnVpnSettings: () -> Unit,
     onOpenPinSetup: () -> Unit,
@@ -93,9 +111,11 @@ fun AdvancedSettingsDialog(
     onClearHistory: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val blockShortForm = uiState.settings.blockShortFormFeeds
     val strictMode = uiState.settings.strictSocialAiMode
     val visionEnabled = uiState.settings.onDeviceVisualSamplingEnabled
     val selectedDns = uiState.settings.dnsProvider
+    val liveLogs by AegisLiveDiagnostics.entries.collectAsStateWithLifecycle()
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -147,17 +167,26 @@ fun AdvancedSettingsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // 1. AI Social Filtering Tuning (Auto-enabled by Total Protection)
+                // 1. Feed & Content Shield Tuning
                 Text(
-                    text = "AI CONTENT SHIELD TUNING",
+                    text = "FEED & CONTENT SHIELD TUNING",
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
                     color = InkBlack
                 )
 
                 AdvancedToggleTile(
+                    icon = Icons.Filled.Block,
+                    title = "Block Reels, Shorts & Explore",
+                    subtitle = "Stops Instagram Reels/Explore, YouTube Shorts, FB Reels, TikTok FYP & Spotlight (DMs & normal videos stay open)",
+                    checked = blockShortForm,
+                    onCheckedChange = onToggleBlockShortFormFeeds,
+                    testTagName = "block_short_form_feeds_switch"
+                )
+
+                AdvancedToggleTile(
                     icon = Icons.Filled.Policy,
                     title = "Strict AI Content Mode",
-                    subtitle = "Prioritize blocking uncertain sexualized previews & feeds",
+                    subtitle = "Prioritize blocking explicit sexualized previews & feeds",
                     checked = strictMode,
                     onCheckedChange = onToggleStrictSocialAi,
                     testTagName = "strict_social_ai_switch"
@@ -171,6 +200,141 @@ fun AdvancedSettingsDialog(
                     onCheckedChange = onToggleOnDeviceVision,
                     testTagName = "on_device_vision_switch"
                 )
+
+                // 1b. OS Private DNS & Platform Algorithm Clean Checklist
+                Text(
+                    text = "PRIVATE DNS & ALGORITHM CLEANUP",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
+                    color = InkBlack
+                )
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PorcelainSurface)
+                        .border(1.dp, CeramicBorder, RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.Security,
+                            contentDescription = null,
+                            tint = EmeraldCore,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Stop Chrome & SIM DNS Bypass (Recommended)",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = InkBlack
+                        )
+                    }
+                    Text(
+                        text = "Android Settings → Network & Internet → Private DNS → Private DNS provider hostname:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkMuted
+                    )
+                    Text(
+                        text = PlatformAlgorithmChecklist.PRIVATE_DNS_CLEANBROWSING_ADULT,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = InkBlack
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TextButton(
+                            onClick = {
+                                onCopyPrivateDnsHostname(PlatformAlgorithmChecklist.PRIVATE_DNS_CLEANBROWSING_ADULT)
+                            },
+                            modifier = Modifier.testTag("copy_private_dns_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ContentCopy,
+                                contentDescription = null,
+                                tint = InkBlack,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy Hostname", color = InkBlack, fontWeight = FontWeight.Bold)
+                        }
+                        TextButton(
+                            onClick = onOpenPrivateDnsSettings,
+                            modifier = Modifier.testTag("open_private_dns_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = null,
+                                tint = EmeraldCore,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Open DNS Settings", color = EmeraldCore, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PorcelainSurface)
+                        .border(1.dp, CeramicBorder, RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.Tune,
+                            contentDescription = null,
+                            tint = InkBlack,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Reset Social Media Algorithms (2-Min Guide)",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = InkBlack
+                        )
+                    }
+                    PlatformAlgorithmChecklist.PLATFORM_GUIDES.forEach { guide ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PureWhite)
+                                .border(1.dp, CeramicBorder, RoundedCornerShape(10.dp))
+                                .clickable { onOpenPlatformApp(guide.packageName) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = guide.platformName,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = InkBlack
+                                )
+                                Text(
+                                    text = guide.stepsSummary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = InkMuted
+                                )
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = "Open ${guide.platformName}",
+                                tint = InkCharcoal,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
 
                 // 2. DNS Upstream Provider
                 Text(
@@ -301,6 +465,105 @@ fun AdvancedSettingsDialog(
                     }
                 }
 
+                // 3b. Live On-Device Diagnostic Log (zero uploads, real-time status)
+                Text(
+                    text = "LIVE ON-DEVICE DIAGNOSTIC LOG",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
+                    color = InkBlack
+                )
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PorcelainSurface)
+                        .border(1.dp, CeramicBorder, RoundedCornerShape(14.dp))
+                        .padding(12.dp)
+                        .testTag("live_diagnostic_log_card"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.BugReport,
+                                contentDescription = null,
+                                tint = InkBlack,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "VPN=${if (uiState.isVpnRunning) "ON" else "OFF"} • DNS=${uiState.dnsRequestsReceived} (${uiState.dnsRequestsBlocked} blk) • A11Y=${if (uiState.isAccessibilityConnected) "ON" else "OFF"}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = InkBlack
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Frames=${uiState.visualFramesAnalyzed} • Vision=${uiState.visualAnalysisState.name}${uiState.lastVpnError?.let { " • VPN Err: $it" } ?: ""}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkMuted
+                    )
+
+                    if (liveLogs.isEmpty()) {
+                        Text(
+                            text = "No live events yet. Enable protection and open Chrome or Instagram to see real-time logs.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkMuted
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PureWhite)
+                                .border(1.dp, CeramicBorder, RoundedCornerShape(10.dp))
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            liveLogs.take(12).forEach { entry ->
+                                Text(
+                                    text = entry.formatLine(),
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.5.sp
+                                    ),
+                                    color = if (entry.isWarning) CrimsonAlert else InkBlack
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = { onCopyDiagnosticLog(AegisLiveDiagnostics.formatExportText()) },
+                            modifier = Modifier.testTag("copy_diagnostic_log_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ContentCopy,
+                                contentDescription = null,
+                                tint = InkBlack,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy Log", color = InkBlack, fontWeight = FontWeight.Bold)
+                        }
+                        TextButton(
+                            onClick = onClearDiagnosticLog,
+                            modifier = Modifier.testTag("clear_diagnostic_log_button")
+                        ) {
+                            Text("Clear", color = InkMuted, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
                 // 4. System Shortcuts & PIN Security
                 Text(
                     text = "SYSTEM & SECURITY CONTROLS",
@@ -318,8 +581,14 @@ fun AdvancedSettingsDialog(
 
                 AdvancedActionRow(
                     icon = Icons.Filled.AdminPanelSettings,
-                    title = "Uninstall Protection & 48h Gate",
-                    subtitle = if (uiState.settings.isUninstallCooldownActive) {
+                    title = if (com.example.engine.ContentFilterEngine.ALLOW_INSTANT_UNINSTALL) {
+                        "Uninstall & Test Mode (Unlocked)"
+                    } else {
+                        "Uninstall Protection & 48h Gate"
+                    },
+                    subtitle = if (com.example.engine.ContentFilterEngine.ALLOW_INSTANT_UNINSTALL) {
+                        "Anti-uninstall locks & cooldowns OFF — uninstall anytime"
+                    } else if (uiState.settings.isUninstallCooldownActive) {
                         "48-hour uninstall wait active (separate from 96h Protection Off)"
                     } else {
                         "Separate 48-hour uninstall cooldown & trusted password"

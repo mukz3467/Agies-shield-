@@ -22,6 +22,7 @@ import com.example.engine.ContentFilterEngine
 import com.example.engine.FilterMatchResult
 import com.example.engine.ai.MultiFrameVisualAggregator
 import com.example.engine.ai.OnDeviceVisionAnalyzer
+import com.example.engine.diagnostics.AegisLiveDiagnostics
 import com.example.engine.protection.AdultAppInstallGuard
 import com.example.engine.protection.AppInstallSource
 import com.example.engine.protection.NetworkBypassMonitor
@@ -31,6 +32,7 @@ import com.example.engine.social.FeedProtectionAction
 import com.example.engine.social.FeedProtectionDecision
 import com.example.engine.social.FeedShieldOverlayController
 import com.example.engine.social.RecommendationFeedProtector
+import com.example.engine.social.ShortFormFeedBlocker
 import com.example.engine.social.VideoSkipCoordinator
 import com.example.engine.social.VideoSkipHost
 import com.example.engine.social.VideoSkipOutcome
@@ -142,7 +144,9 @@ class AegisAccessibilityService : AccessibilityService() {
             LocalVideoLibraryScanner.hydrateFlaggedVideoNames(repository)
         }
         autoHealVpnIfNeeded()
-        Log.d(TAG, "AegisAccessibilityService connected; social & device-wide on-device video monitoring armed")
+        val modeNote = if (ContentFilterEngine.ALLOW_INSTANT_UNINSTALL) " (Uninstallable Test Mode)" else ""
+        AegisLiveDiagnostics.log("A11Y", "Accessibility Shield connected & armed$modeNote")
+        Log.d(TAG, "AegisAccessibilityService connected$modeNote")
     }
 
     override fun onTrimMemory(level: Int) {
@@ -198,9 +202,11 @@ class AegisAccessibilityService : AccessibilityService() {
         autoHealVpnIfNeeded()
 
         // HIGHEST PRIORITY (runs BEFORE general cooldown): Anti-Uninstall & Tamper Guard
-        // Only triggers on genuine Aegis Shield uninstall/tamper dialogs outside onboarding & grace windows.
-        val isAntiUninstallArmed = ContentFilterEngine.isStrictLockArmed() ||
-            SystemGuardChecker.isDeviceAdminActive(applicationContext)
+        // Disabled while ALLOW_INSTANT_UNINSTALL is true so the user can freely test and uninstall.
+        val isAntiUninstallArmed = !ContentFilterEngine.ALLOW_INSTANT_UNINSTALL && (
+            ContentFilterEngine.isStrictLockArmed() ||
+                SystemGuardChecker.isDeviceAdminActive(applicationContext)
+            )
         if (isAntiUninstallArmed &&
             ContentFilterEngine.isAntiUninstallSurfacePackage(pkg) &&
             now - lastTamperInterceptTimestamp >= TAMPER_INTERCEPT_COOLDOWN_MS
@@ -439,6 +445,43 @@ class AegisAccessibilityService : AccessibilityService() {
                 sourceNode = matchedNode
             )
             return
+        }
+
+        // 7b. Deterministic Short-Form & Discovery Feed Blocker (Instagram Reels/Explore,
+        //     YouTube Shorts, Facebook Reels, TikTok For You, Snapchat Spotlight).
+        //     Zero AI mistakes, zero thirst-trap frames visible, normal DMs/videos stay open!
+        if (ContentFilterEngine.isShortFormFeedBlockerEnabled() &&
+            ShortFormFeedBlocker.isSupportedPackage(pkg)
+        ) {
+            val shortFormMatch = ShortFormFeedBlocker.detectLiveSurface(pkg, root)
+            if (shortFormMatch.blocked) {
+                lastInterceptTimestamp = now
+                stopBackgroundVideoMonitor()
+                val sig = "short_form_${pkg}_${shortFormMatch.surfaceLabel.hashCode()}"
+                AegisLiveDiagnostics.log(
+                    "SHORT_FEED",
+                    "Blocked ${shortFormMatch.surfaceLabel} (${shortFormMatch.matchedIndicator})"
+                )
+                feedOverlayController.showShortFormFeedBlockedOverlay(
+                    platformName = shortFormMatch.platformName,
+                    surfaceLabel = shortFormMatch.surfaceLabel,
+                    signature = sig,
+                    onLeaveShortFormFeed = {
+                        runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }
+                    }
+                )
+                recordDeduplicatedAiEvent(
+                    signature = sig,
+                    platformKey = platform.key,
+                    platformName = shortFormMatch.platformName,
+                    layer = ShieldLayers.APP_SEARCH_GUARD,
+                    matchedRule = "Short-Form Feed Blocked: ${shortFormMatch.surfaceLabel}",
+                    now = now
+                )
+                return
+            } else {
+                feedOverlayController.hideShortFormOverlayIfActive()
+            }
         }
 
         // 8. Personal Device-Only Social Feed & Video Protection (strictly scoped to supported social/video platforms)
@@ -1674,6 +1717,11 @@ class AegisAccessibilityService : AccessibilityService() {
             }
         }
 
+        AegisLiveDiagnostics.log(
+            "FILTER",
+            "$platformName: $matchedRule (${decision.action.name})"
+        )
+
         serviceScope.launch {
             repository.recordBlockedEvent(
                 platformKey = platformKey,
@@ -1720,6 +1768,7 @@ class AegisAccessibilityService : AccessibilityService() {
         _isConnected.value = false
         stopBackgroundVideoMonitor()
         feedOverlayController.hideAll()
+        AegisLiveDiagnostics.log("A11Y", "Accessibility Shield disconnected/killed by system", isWarning = true)
         if (ContentFilterEngine.isTotalProtectionArmed()) {
             SystemGuardChecker.notifyProtectionNeedsAttention(
                 applicationContext,
@@ -1748,11 +1797,11 @@ class AegisAccessibilityService : AccessibilityService() {
         private const val VPN_AUTO_HEAL_COOLDOWN_MS = 12_000L
         private const val VPN_HEAL_WINDOW_MS = 180_000L
         private const val MAX_VPN_HEAL_ATTEMPTS_PER_WINDOW = 3
-        private const val AI_VISUAL_SCAN_INTERVAL_STRICT_MS = 1000L
-        private const val AI_VISUAL_SCAN_INTERVAL_NORMAL_MS = 1600L
-        private const val AI_VISUAL_SCAN_INTERVAL_LOW_RAM_STRICT_MS = 1600L
-        private const val AI_VISUAL_SCAN_INTERVAL_LOW_RAM_NORMAL_MS = 2400L
-        private const val SCROLL_TRIGGERED_SCAN_MIN_INTERVAL_MS = 650L
+        private const val AI_VISUAL_SCAN_INTERVAL_STRICT_MS = 1600L
+        private const val AI_VISUAL_SCAN_INTERVAL_NORMAL_MS = 2200L
+        private const val AI_VISUAL_SCAN_INTERVAL_LOW_RAM_STRICT_MS = 2200L
+        private const val AI_VISUAL_SCAN_INTERVAL_LOW_RAM_NORMAL_MS = 3000L
+        private const val SCROLL_TRIGGERED_SCAN_MIN_INTERVAL_MS = 950L
         private const val RAPID_MULTIFRAME_FOLLOWUP_DELAY_MS = 650L
         private const val VIDEO_BUFFER_FOLLOWUP_DELAY_MS = 1050L
         private const val POST_SKIP_VERIFY_DELAY_MS = 420L

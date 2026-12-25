@@ -345,14 +345,22 @@ fun ShieldDashboardScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.Filled.HourglassTop,
+                                    imageVector = if (com.example.engine.ContentFilterEngine.ALLOW_INSTANT_UNINSTALL) {
+                                        Icons.Filled.PowerSettingsNew
+                                    } else {
+                                        Icons.Filled.HourglassTop
+                                    },
                                     contentDescription = null,
                                     tint = InkBlack,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = "TURN OFF PROTECTION (4-DAY WAIT)",
+                                    text = if (com.example.engine.ContentFilterEngine.ALLOW_INSTANT_UNINSTALL) {
+                                        "TURN OFF PROTECTION (TEST MODE)"
+                                    } else {
+                                        "TURN OFF PROTECTION (4-DAY WAIT)"
+                                    },
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Black),
                                     color = InkBlack
                                 )

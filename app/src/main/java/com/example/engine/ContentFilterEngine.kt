@@ -25,7 +25,8 @@ data class FilterConfigSnapshot(
     val totalProtectionArmed: Boolean = false,
     val aiSocialShieldEnabled: Boolean = true,
     val strictSocialAiMode: Boolean = true,
-    val onDeviceVisualSamplingEnabled: Boolean = true
+    val onDeviceVisualSamplingEnabled: Boolean = true,
+    val blockShortFormFeeds: Boolean = true
 )
 
 /**
@@ -38,6 +39,13 @@ data class FilterConfigSnapshot(
  * 4) Night-time strict window policy (7:00 PM – 6:00 AM) + 24/7 permanent Reels/Shorts/Explore/Spotlight Guard
  */
 object ContentFilterEngine {
+
+    /**
+     * Temporary testing switch: when true, Anti-Uninstall/Tamper blocking and the
+     * 48h/96h deactivation cooldowns are bypassed so the owner can freely test performance,
+     * turn protection on/off, deactivate Device Admin, and uninstall normally at any time.
+     */
+    const val ALLOW_INSTANT_UNINSTALL: Boolean = true
 
     private val configRef = AtomicReference(FilterConfigSnapshot())
 
@@ -58,7 +66,8 @@ object ContentFilterEngine {
         totalProtectionArmed: Boolean = false,
         aiSocialShieldEnabled: Boolean = true,
         strictSocialAiMode: Boolean = true,
-        onDeviceVisualSamplingEnabled: Boolean = true
+        onDeviceVisualSamplingEnabled: Boolean = true,
+        blockShortFormFeeds: Boolean = true
     ) {
         val domains = customRules
             .filter { it.type == RuleTypes.DOMAIN }
@@ -86,7 +95,8 @@ object ContentFilterEngine {
                 totalProtectionArmed = totalProtectionArmed,
                 aiSocialShieldEnabled = aiSocialShieldEnabled || strongArmed,
                 strictSocialAiMode = strictSocialAiMode,
-                onDeviceVisualSamplingEnabled = onDeviceVisualSamplingEnabled
+                onDeviceVisualSamplingEnabled = onDeviceVisualSamplingEnabled,
+                blockShortFormFeeds = blockShortFormFeeds
             )
         )
     }
@@ -110,6 +120,8 @@ object ContentFilterEngine {
     fun isStrictSocialAiMode(): Boolean = configRef.get().strictSocialAiMode
 
     fun isOnDeviceVisualSamplingEnabled(): Boolean = configRef.get().onDeviceVisualSamplingEnabled
+
+    fun isShortFormFeedBlockerEnabled(): Boolean = configRef.get().blockShortFormFeeds
 
     /**
      * Synchronously primes strict/permanent/total-protection flags from SharedPreferences on process boot

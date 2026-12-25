@@ -72,10 +72,13 @@ fun UninstallGateScreen(
     onVerifyPassword: (String) -> Boolean,
     onDisarmForUninstall: () -> Unit,
     onOpenDeviceAdminSettings: () -> Unit,
+    onOpenAppInfoSettings: () -> Unit = {},
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onClose)
+
+    val instantUninstallMode = com.example.engine.ContentFilterEngine.ALLOW_INSTANT_UNINSTALL
 
     val settings = uiState.settings
     val nowMs = uiState.nowEpochMs
@@ -117,12 +120,20 @@ fun UninstallGateScreen(
                 Spacer(Modifier.width(4.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Uninstall Protection Gate",
+                        text = if (instantUninstallMode) {
+                            "Uninstall & Test Mode"
+                        } else {
+                            "Uninstall Protection Gate"
+                        },
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black),
                         color = InkBlack
                     )
                     Text(
-                        text = "48-HOUR UNINSTALL WAIT (SEPARATE FROM 96H PROTECTION OFF)",
+                        text = if (instantUninstallMode) {
+                            "INSTANT UNINSTALL ENABLED FOR PERFORMANCE TESTING"
+                        } else {
+                            "48-HOUR UNINSTALL WAIT (SEPARATE FROM 96H PROTECTION OFF)"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = InkCharcoal
                     )
@@ -179,12 +190,14 @@ fun UninstallGateScreen(
 
                     StatusPill3D(
                         label = when {
+                            instantUninstallMode -> "OPEN"
                             isCooldownComplete -> "READY"
                             isCooldownRunning -> "WAITING"
                             else -> "ARMED"
                         },
                         active = true,
                         activeColor = when {
+                            instantUninstallMode -> EmeraldCore
                             isCooldownComplete -> EmeraldCore
                             isCooldownRunning -> AmberStandby
                             else -> EmeraldCore
@@ -195,7 +208,11 @@ fun UninstallGateScreen(
                 Spacer(Modifier.height(12.dp))
 
                 Text(
-                    text = "This 48-hour uninstall wait is independent of the 96-hour Protection Off countdown. Android always retains ultimate OS control over Device Admin and app removal, while this gate adds deliberate friction against impulsive removal.",
+                    text = if (instantUninstallMode) {
+                        "Anti-uninstall locks, tamper blocking, and the 48h/96h waiting timers are temporarily turned OFF so you can test performance and uninstall normally anytime."
+                    } else {
+                        "This 48-hour uninstall wait is independent of the 96-hour Protection Off countdown. Android always retains ultimate OS control over Device Admin and app removal, while this gate adds deliberate friction against impulsive removal."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = InkCharcoal
                 )
@@ -203,6 +220,54 @@ fun UninstallGateScreen(
                 Spacer(Modifier.height(14.dp))
 
                 when {
+                    instantUninstallMode -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(PorcelainSurface)
+                                .border(1.4.dp, EmeraldCore, RoundedCornerShape(14.dp))
+                                .padding(14.dp)
+                                .testTag("instant_uninstall_test_panel"),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "READY TO UNINSTALL ANYTIME",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Black),
+                                color = EmeraldCore
+                            )
+                            Text(
+                                text = "1. Tap below to stop protection & VPN.\n2. If Device Admin is active, turn it off in Device Admin Settings.\n3. Open App Info (or long-press the app icon) and tap Uninstall.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = InkBlack
+                            )
+                            Tactile3DButton(
+                                text = "STOP PROTECTION & DISARM NOW",
+                                icon = Icons.Filled.LockOpen,
+                                onClick = onDisarmForUninstall,
+                                modifier = Modifier.fillMaxWidth(),
+                                testTagName = "instant_disarm_uninstall_button"
+                            )
+                            Tactile3DButton(
+                                text = "OPEN APP INFO TO UNINSTALL",
+                                icon = Icons.Filled.AdminPanelSettings,
+                                onClick = onOpenAppInfoSettings,
+                                modifier = Modifier.fillMaxWidth(),
+                                testTagName = "open_app_info_uninstall_button"
+                            )
+                            TextButton(
+                                onClick = onOpenDeviceAdminSettings,
+                                modifier = Modifier.align(Alignment.CenterHorizontally)
+                            ) {
+                                Text(
+                                    text = "Open Android Device Admin Settings",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = InkBlack
+                                )
+                            }
+                        }
+                    }
+
                     isCooldownRunning -> {
                         Column(
                             modifier = Modifier

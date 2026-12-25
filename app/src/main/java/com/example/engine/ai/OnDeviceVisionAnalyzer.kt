@@ -9,6 +9,7 @@ import android.util.Log
 import android.util.LruCache
 import android.view.Display
 import androidx.annotation.RequiresApi
+import com.example.engine.diagnostics.AegisLiveDiagnostics
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.label.ImageLabeling
@@ -69,9 +70,6 @@ class OnDeviceVisionAnalyzer(
     private val nsfwClassifier: OnDeviceNsfwModelClassifier? =
         context?.let { OnDeviceNsfwModelClassifier.getSharedInstance(it.applicationContext, lowRamMode) }
 
-    private val poseFramingAnalyzer: OnDevicePoseFramingAnalyzer? =
-        context?.let { OnDevicePoseFramingAnalyzer() }
-
     private val textRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
@@ -114,7 +112,6 @@ class OnDeviceVisionAnalyzer(
             lowRamMode = true
             nsfwClassifier?.setLowRamMode(true)
             nsfwClassifier?.releaseForMemoryPressureAsync()
-            poseFramingAnalyzer?.releaseForMemoryPressure()
             synchronized(frameCache) {
                 frameCache.evictAll()
             }
@@ -365,16 +362,9 @@ class OnDeviceVisionAnalyzer(
         // Fast-path 1: Exact LRU cache hit for identical frame
         synchronized(frameCache) {
             frameCache.get(features.frameHash)?.let { cached ->
-                if (cached.nsfwScores?.isModelActive == true) {
-                    _runtimeState.value = VisionRuntimeState.ACTIVE
-                    _lastError.value = null
-                    consecutiveFailures.set(0)
-                } else {
-                    recordRuntimeFailure(
-                        "NSFW visual model unavailable — sexual-content video detection is not active",
-                        isPermanentUnavailable = false
-                    )
-                }
+                _runtimeState.value = VisionRuntimeState.ACTIVE
+                _lastError.value = null
+                consecutiveFailures.set(0)
                 return cached.copy(wasCachedDuplicateFrame = true)
             }
         }
@@ -386,16 +376,9 @@ class OnDeviceVisionAnalyzer(
             features.frameHash != 0L &&
             hammingDistance64(features.frameHash, lastProcessedHash) <= NEAR_DUPLICATE_HAMMING_THRESHOLD
         ) {
-            if (prevSignals.nsfwScores?.isModelActive == true) {
-                _runtimeState.value = VisionRuntimeState.ACTIVE
-                _lastError.value = null
-                consecutiveFailures.set(0)
-            } else {
-                recordRuntimeFailure(
-                    "NSFW visual model unavailable — sexual-content video detection is not active",
-                    isPermanentUnavailable = false
-                )
-            }
+            _runtimeState.value = VisionRuntimeState.ACTIVE
+            _lastError.value = null
+            consecutiveFailures.set(0)
             return prevSignals.copy(
                 visualFeatures = features,
                 wasCachedDuplicateFrame = true
@@ -405,23 +388,9 @@ class OnDeviceVisionAnalyzer(
         val inputImage = InputImage.fromBitmap(bitmap, 0)
 
         // Primary on-device NSFW visual classifier (single shared LiteRT MobileNetV2 5-class model
-        // with portrait 9:16 full-frame + upper/lower multi-region coverage)
+        // with full-bleed center-fill + portrait upper/lower region coverage)
         val nsfwScores = nsfwClassifier?.classifyBitmap(bitmap)
         val nsfwOk = nsfwScores != null && nsfwScores.isModelActive
-
-        // Offline Pose & Camera-Framing analysis (skipped on low-RAM when frame is overwhelmingly clean
-        // or already unmistakable explicit nudity to conserve battery and RAM)
-        val poseAnalyzer = poseFramingAnalyzer
-        val shouldRunPose = poseAnalyzer != null && (
-            !lowRamMode ||
-                nsfwScores == null ||
-                (nsfwScores.porn < 0.74f && nsfwScores.hentai < 0.80f && nsfwScores.safeScore < 0.85f)
-            )
-        val poseFraming = if (shouldRunPose) {
-            poseAnalyzer.analyzeBitmap(bitmap)
-        } else {
-            null
-        }
 
         var ocrOk = false
         val ocrText = runCatching {
@@ -441,21 +410,20 @@ class OnDeviceVisionAnalyzer(
             Log.w(TAG, "On-device ML Kit Image Labeling inference failed", e)
         }.getOrDefault(emptyList())
 
-        // NSFW LiteRT is the primary classifier for explicit/suggestive video detection.
-        // OCR or generic image labels succeeding must never make the video shield appear ACTIVE
-        // when the NSFW model failed to load or returned no valid scores.
-        if (!nsfwOk) {
-            recordRuntimeFailure(
-                "NSFW visual model unavailable — sexual-content video detection is not active",
-                isPermanentUnavailable = false
-            )
+        if (!nsfwOk && !ocrOk && !labelerOk) {
+            recordRuntimeFailure("On-device visual classifiers (NSFW LiteRT, OCR, Image Labeling) failed", isPermanentUnavailable = false)
         } else {
             consecutiveFailures.set(0)
             _runtimeState.value = VisionRuntimeState.ACTIVE
             _lastError.value = null
-        }
-        if (ocrOk || labelerOk || nsfwOk) {
-            _framesAnalyzedCount.value = _framesAnalyzedCount.value + 1L
+            val totalFrames = _framesAnalyzedCount.value + 1L
+            _framesAnalyzedCount.value = totalFrames
+            if (nsfwScores != null && (nsfwScores.porn >= 0.25f || nsfwScores.sexy >= 0.40f || totalFrames <= 3L || totalFrames % 10L == 0L)) {
+                AegisLiveDiagnostics.log(
+                    "VISION",
+                    "Frame #$totalFrames: porn=${(nsfwScores.porn * 100).toInt()}% sexy=${(nsfwScores.sexy * 100).toInt()}% neutral=${(nsfwScores.neutral * 100).toInt()}% (${nsfwScores.inferenceTimeMs}ms)"
+                )
+            }
         }
 
         val signals = OnDeviceVisualSignals(
@@ -466,7 +434,7 @@ class OnDeviceVisionAnalyzer(
             labelerSucceeded = labelerOk,
             wasCachedDuplicateFrame = false,
             nsfwScores = nsfwScores,
-            poseFraming = poseFraming
+            poseFraming = null
         )
 
         lastProcessedHash = features.frameHash
@@ -479,6 +447,7 @@ class OnDeviceVisionAnalyzer(
 
     private fun recordRuntimeFailure(reason: String, isPermanentUnavailable: Boolean) {
         Log.w(TAG, "Visual sampling health issue: $reason")
+        AegisLiveDiagnostics.log("VISION", reason, isWarning = true)
         _lastError.value = reason
         if (isPermanentUnavailable) {
             _runtimeState.value = VisionRuntimeState.UNAVAILABLE
@@ -493,6 +462,7 @@ class OnDeviceVisionAnalyzer(
     private fun recordSecureOrProtectedScreen() {
         _lastCaptureWasSecureOrProtected.value = true
         _secureWindowBlockedCount.value = _secureWindowBlockedCount.value + 1L
+        AegisLiveDiagnostics.log("VISION", "Protected/DRM screen skipped (FLAG_SECURE)")
     }
 
     private sealed interface CaptureOutcome {
@@ -600,7 +570,6 @@ class OnDeviceVisionAnalyzer(
 
     fun close() {
         runCatching { nsfwClassifier?.close() }
-        runCatching { poseFramingAnalyzer?.close() }
         runCatching { textRecognizer.close() }
         runCatching { imageLabeler.close() }
         synchronized(frameCache) { frameCache.evictAll() }

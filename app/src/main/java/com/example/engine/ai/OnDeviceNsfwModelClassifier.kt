@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.os.SystemClock
 import android.util.Log
+import com.example.engine.diagnostics.AegisLiveDiagnostics
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.Environment
@@ -148,18 +149,16 @@ class OnDeviceNsfwModelClassifier(
                 letterboxCanvas = Canvas(it)
             }
         val canvas = letterboxCanvas ?: Canvas(targetBitmap).also { letterboxCanvas = it }
-        canvas.drawColor(Color.rgb(124, 124, 124))
 
-        val scale = minOf(
-            INPUT_WIDTH.toFloat() / source.width.toFloat(),
-            INPUT_HEIGHT.toFloat() / source.height.toFloat()
-        )
-        val dstW = (source.width * scale).toInt().coerceIn(1, INPUT_WIDTH)
-        val dstH = (source.height * scale).toInt().coerceIn(1, INPUT_HEIGHT)
-        val left = (INPUT_WIDTH - dstW) / 2
-        val top = (INPUT_HEIGHT - dstH) / 2
-        val srcRect = Rect(0, 0, source.width, source.height)
-        val dstRect = Rect(left, top, left + dstW, top + dstH)
+        // Full-bleed aspect-preserving center-fill (NO artificial gray letterbox bars that
+        // distort MobileNetV2's training distribution into "drawings"/"neutral" on 9:16 video!)
+        val srcW = source.width
+        val srcH = source.height
+        val side = minOf(srcW, srcH)
+        val cropLeft = (srcW - side) / 2
+        val cropTop = (srcH - side) / 2
+        val srcRect = Rect(cropLeft, cropTop, cropLeft + side, cropTop + side)
+        val dstRect = Rect(0, 0, INPUT_WIDTH, INPUT_HEIGHT)
         canvas.drawBitmap(source, srcRect, dstRect, letterboxPaint)
 
         targetBitmap.getPixels(pixelScratch, 0, INPUT_WIDTH, 0, 0, INPUT_WIDTH, INPUT_HEIGHT)
@@ -257,18 +256,21 @@ class OnDeviceNsfwModelClassifier(
             _isLoaded.value = true
             _lastLoadError.value = null
             Log.d(TAG, "Loaded offline LiteRT NSFW MobileNetV2 model from ${stagedFile.name}")
+            AegisLiveDiagnostics.log("VISION", "LiteRT NSFW model loaded (${stagedFile.name})")
             model
         } catch (e: LiteRtException) {
             Log.e(TAG, "LiteRT NSFW model failed to initialize", e)
             permanentlyFailed = true
             _isLoaded.value = false
             _lastLoadError.value = "LiteRT initialization failed: ${e.message ?: "unknown"}"
+            AegisLiveDiagnostics.log("VISION", "LiteRT init failed: ${e.message}", isWarning = true)
             null
         } catch (t: Throwable) {
             Log.e(TAG, "Offline NSFW model unavailable", t)
             permanentlyFailed = true
             _isLoaded.value = false
             _lastLoadError.value = "NSFW model unavailable: ${t.message ?: t.javaClass.simpleName}"
+            AegisLiveDiagnostics.log("VISION", "NSFW model error: ${t.message}", isWarning = true)
             null
         }
     }

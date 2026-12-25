@@ -754,17 +754,34 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun deactivateTotalProtectionImmediatelyForTesting() {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            repository.disarmForUninstall()
+            repository.deactivateTotalProtectionAfterCooldown()
+            AegisVpnService.forceDeactivate(ctx)
+            SystemGuardChecker.clearAttentionNotification(ctx)
+            setupWizardVisibleFlow.value = false
+            setupPausedFlow.value = false
+            showBanner("Protection OFF (Test Mode) — you can uninstall anytime")
+            delay(300L)
+            refreshSystemGuardStatuses()
+        }
+    }
+
     fun deactivateTotalProtectionNow() {
         val ctx = getApplication<Application>()
         viewModelScope.launch {
-            val eval = ProtectionCooldownManager.evaluate(
-                record = repository.settingsFlow.first().protectionOffCooldown,
-                nowWallMs = System.currentTimeMillis(),
-                nowElapsedMs = SystemClock.elapsedRealtime()
-            )
-            if (!eval.isExpiredReadyToDeactivate) {
-                showBanner("Wait until the 96-hour countdown completes (${eval.formattedRemaining} left)")
-                return@launch
+            if (!ContentFilterEngine.ALLOW_INSTANT_UNINSTALL) {
+                val eval = ProtectionCooldownManager.evaluate(
+                    record = repository.settingsFlow.first().protectionOffCooldown,
+                    nowWallMs = System.currentTimeMillis(),
+                    nowElapsedMs = SystemClock.elapsedRealtime()
+                )
+                if (!eval.isExpiredReadyToDeactivate) {
+                    showBanner("Wait until the 96-hour countdown completes (${eval.formattedRemaining} left)")
+                    return@launch
+                }
             }
             repository.deactivateTotalProtectionAfterCooldown()
             AegisVpnService.forceDeactivate(ctx)
@@ -962,6 +979,24 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setBlockShortFormFeeds(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setBlockShortFormFeeds(enabled)
+            showBanner(
+                if (enabled) {
+                    "Reels, Shorts & Explore Blocker ON — DMs & normal videos stay open"
+                } else {
+                    "Reels, Shorts & Explore Blocker paused"
+                }
+            )
+        }
+    }
+
+    fun clearLiveDiagnostics() {
+        com.example.engine.diagnostics.AegisLiveDiagnostics.clear()
+        showBanner("Live diagnostic log cleared")
+    }
+
     fun setUninstallPassword(password: String) {
         viewModelScope.launch {
             repository.setUninstallPassword(password)
@@ -988,15 +1023,18 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun disarmAntiUninstallForRemoval() {
         val ctx = getApplication<Application>()
         viewModelScope.launch {
-            val unlockAt = repository.settingsFlow.first().uninstallUnlockAtMs
-            if (unlockAt <= 0L || unlockAt > System.currentTimeMillis()) {
-                showBanner("Complete the 48-hour Uninstall Wait before disarming")
-                return@launch
+            if (!ContentFilterEngine.ALLOW_INSTANT_UNINSTALL) {
+                val unlockAt = repository.settingsFlow.first().uninstallUnlockAtMs
+                if (unlockAt <= 0L || unlockAt > System.currentTimeMillis()) {
+                    showBanner("Complete the 48-hour Uninstall Wait before disarming")
+                    return@launch
+                }
             }
             repository.disarmForUninstall()
+            repository.deactivateTotalProtectionAfterCooldown()
             AegisVpnService.forceDeactivate(ctx)
             SystemGuardChecker.clearAttentionNotification(ctx)
-            showBanner("Anti-Tamper disarmed — you may now deactivate Device Admin and uninstall")
+            showBanner("Ready to uninstall — turn off Device Admin (if active) and uninstall normally")
             delay(300L)
             refreshSystemGuardStatuses()
         }
